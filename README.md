@@ -3,6 +3,10 @@
 A native Rust control panel (egui/eframe) for the [RustingStrata](https://github.com/RustingStudio/RustingStrata)
 inference engine. For WINDOWS!!
 
+> **Disclaimer — vibecoded:** this entire project was written by Qwen4 (AI) with essentially
+> no human review. It works for its author; treat it as experimental and read the code before
+> trusting it anywhere that matters.
+
 - **Server** tab — pick a GGUF model (split shards are grouped), set ctx / KV format / backend /
   GPU / parallel / address / sampling, then Start/Stop the OpenAI-compatible server with a live log
   and an "open chat page" button.
