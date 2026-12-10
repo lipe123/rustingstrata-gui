@@ -182,7 +182,7 @@ fn apply_sampling_preset(s: &mut Settings, preset: &str) {
             s.repeat_penalty = 1.0;
             s.force_sampling = true;
         }
-        // General purpose — matches runqwen4.ps1 (temp 0.7 + Qwen's loop fix).
+        // General purpose — Qwen chat defaults (temp 0.7 + loop fix).
         "balanced" => {
             s.temp = 0.7;
             s.top_k = 0;
@@ -1778,7 +1778,7 @@ impl StrataApp {
             self.status = "Bench or calibrate is still running — stop it before starting the server".into();
             return;
         }
-        // Same for a server started outside the GUI (e.g. runqwen4.ps1): a second
+        // Same for a server started outside the GUI : a second
         // engine would load the model into VRAM that is already occupied.
         let addr = self.settings.addr.trim().to_string();
         if is_server_listening(&addr) {
