@@ -1,0 +1,8 @@
+# build output
+/target/
+
+# runtime state (personal paths, crash logs)
+strata-gui.json
+strata-gui-panic.log
+*.old
+.hermes.md
