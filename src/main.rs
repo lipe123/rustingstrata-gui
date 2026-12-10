@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Strata GUI — a native control panel for the RustingStrata inference engine.
+//! Rusting Strata GUI — a native control panel for the RustingStrata inference engine.
 //!
 //! Wraps the rustingstrata CLI: pick a GGUF model, start/stop the OpenAI-compatible
 //! server, run calibration (tuning) and bench, and keep all engine data (tuning

@@ -1,4 +1,4 @@
-# Strata GUI
+# Rusting Strata GUI
 
 A native Rust control panel (egui/eframe) for the [RustingStrata](https://github.com/RustingStudio/RustingStrata)
 inference engine. For WINDOWS!!
