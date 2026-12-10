@@ -1,55 +1,53 @@
-# Strata GUI License
+# License
 
-Copyright (c) 2026 Cecil. All rights reserved except as expressly
+Copyright (c) 2026. All rights reserved except as expressly
 granted below.
 
 ## 1. Permission
 
 Subject to this license, you may use, copy, study, modify, and distribute
-Strata GUI and modified versions of Strata GUI.
+this software and modified versions of it.
 
-You may use Strata GUI for personal, educational, research, experimental, and
+You may use this software for personal, educational, research, experimental, and
 commercial purposes. You may build, distribute, and sell applications, tools,
-services, and other works that use Strata GUI, and you may sell or offer what
+services, and other works that use this software, and you may sell or offer what
 you generate with it.
 
-## 2. No Commercial Resale of Strata GUI
+## 2. No Commercial Resale
 
-You may not sell, license for a fee, rent, or charge for access to Strata GUI,
+You may not sell, license for a fee, rent, or charge for access to this software,
 whether in its original form or with modifications, when the product or
-service being offered is substantially Strata GUI or is marketed as a
-substitute for Strata GUI.
+service being offered is substantially this software or is marketed as a
+substitute for it.
 
 This restriction does not prohibit charging money for an application, tool,
 model, service, or other work permitted by Section 1 merely because it uses,
-includes, or was made with Strata GUI. For example, you may run a paid chat or
-API service controlled through Strata GUI, as long as you are not selling
-Strata GUI itself as an inference control panel.
+includes, or was made with this software. For example, you may run a paid chat or
+API service controlled through this software, as long as you are not selling
+this software itself as an inference control panel.
 
 ## 3. Attribution
 
-You may not claim that you created the original Strata GUI project.
+You may not claim that you created the original project.
 
-Every copy or substantial portion of Strata GUI that you distribute, including
+Every copy or substantial portion of this software that you distribute, including
 a modified version, must:
 
 1. include this license and the copyright notice above;
-2. clearly identify Cecil (github.com/lipe123) as the author of Strata GUI;
-3. clearly describe any significant modifications you made; and
-4. be distributed under this same license.
+2. clearly describe any significant modifications you made; and
+3. be distributed under this same license.
 
-Strata GUI is a companion control panel for RustingStrata by Vasyl Trefilov,
+This software is a companion control panel for RustingStrata by Vasyl Trefilov,
 which it neither includes nor modifies. Any documentation, credits, package
-metadata, or other notices supplied with works that use Strata GUI must
+metadata, or other notices supplied with works that use this software must
 include this acknowledgement:
 
 > Uses RustingStrata by Vasyl Trefilov.
 
 ## 4. No Endorsement
 
-This license does not grant permission to use the author's name, the Strata
-GUI name, or the RustingStrata name and branding to imply endorsement of you,
-your work, or your organization.
+This license does not grant permission to use the RustingStrata name and branding
+to imply endorsement of you, your work, or your organization.
 
 ## 5. Termination
 
