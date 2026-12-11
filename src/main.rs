@@ -2859,6 +2859,26 @@ impl StrataApp {
                 ui.label("");
                 ui.end_row();
             });
+
+
+        // Expert RAM/VRAM split testing controls
+        egui::Grid::new("cal_expert_split")
+            .num_columns(4)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                help_label(ui, "cpu frac", "CPU share of missing prefill experts (0.0–1.0). Lower = more GPU work, higher = offload more to CPU threads. Empty = engine adapts automatically.");
+                ui.label(":");
+                let mut frac_str = s.cal_cpu_frac.map(|f| format!("{:.2}", f)).unwrap_or_default();
+                if ui.add(egui::TextEdit::singleline(&mut frac_str).desired_width(60.0)).changed() {
+                    s.cal_cpu_frac = frac_str.trim().parse::<f64>().ok();
+                }
+                ui.end_row();
+
+                help_label(ui, "prefill cpu", "Compute missing experts on CPU during prefill. Can change prompt numerics but may improve throughput when VRAM is tight.");
+                ui.label(":");
+                ui.checkbox(&mut s.cal_prefill_cpu, "");
+                ui.end_row();
+            });
         ui.add_space(6.0);
 
         ui.horizontal(|ui| {
