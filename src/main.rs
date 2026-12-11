@@ -88,6 +88,12 @@ struct Settings {
     /// Prefill chunk size (--chunk): "auto"/empty = engine default; "dynamic" or a token count.
     #[serde(default)]
     chunk: String,
+    /// CPU share of missing prefill experts (0.0–1.0). None = engine default (adapts).
+    #[serde(default)]
+    cal_cpu_frac: Option<f64>,
+    /// Compute missing experts on CPU during prefill (can change numerics).
+    #[serde(default)]
+    cal_prefill_cpu: bool,
     // calibrate defaults
     cal_ctx: u32,
     cal_kv: String,
@@ -144,6 +150,8 @@ impl Default for Settings {
             spec_type: String::new(),
             spec_draft_n_max: 0,
             chunk: String::new(),
+            cal_cpu_frac: None,
+            cal_prefill_cpu: false,
             cal_ctx: 4096,
             cal_kv: "q8".into(),
             cal_backend: "vulkan".into(),
@@ -1974,6 +1982,12 @@ impl StrataApp {
                 .arg(&s.cal_device);
             if s.threads > 0 {
                 cmd.arg("--threads").arg(s.threads.to_string());
+            }
+            if let Some(frac) = s.cal_cpu_frac {
+                cmd.arg("--cpu-frac").arg(frac.to_string());
+            }
+            if s.cal_prefill_cpu {
+                cmd.arg("--prefill-cpu");
             }
             apply_env(&mut cmd, s);
             cmd
