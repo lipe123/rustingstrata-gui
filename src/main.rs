@@ -1386,6 +1386,10 @@ struct StrataApp {
     /// ⟳ Refresh button or a models-folder change — never re-walked per frame.
     side_mm: Vec<String>,
     side_mtp: Vec<String>,
+    /// True after clicking "Unload model" until stats confirm completion.
+    unload_pending: bool,
+    /// Instant when unload was requested (for timeout safety net).
+    unload_requested_at: Option<std::time::Instant>,
     /// Downloads tab: HF search results + repo listing + active download state.
     dl_results: Vec<RepoHit>,
     dl_files: Vec<DlFile>,
@@ -1450,6 +1454,8 @@ impl StrataApp {
             engine_version,
             stats: None,
             stats_rx,
+            unload_pending: false,
+            unload_requested_at: None,
             dl_results: Vec::new(),
             dl_files: Vec::new(),
             dl_searching: false,
@@ -2234,7 +2240,27 @@ impl eframe::App for StrataApp {
             *a = self.settings.addr.trim().to_string();
         }
         while let Ok(snap) = self.stats_rx.try_recv() {
+            // Detect unload completion before moving snap
+            if self.unload_pending {
+                if let Some(ref s) = snap {
+                    if s.model.is_empty() {
+                        self.status = "model unloaded ✓".into();
+                        self.unload_pending = false;
+                        self.unload_requested_at = None;
+                    }
+                }
+            }
             self.stats = snap;
+        }
+        // Timeout safety net: if no confirmation after 60s, assume done
+        if self.unload_pending {
+            if let Some(t) = self.unload_requested_at {
+                if t.elapsed() > Duration::from_secs(60) {
+                    self.status = "unload likely complete (no confirmation received)".into();
+                    self.unload_pending = false;
+                    self.unload_requested_at = None;
+                }
+            }
         }
         if self.tab == Tab::Server {
             ui.ctx().request_repaint_after(Duration::from_millis(700));
@@ -2640,7 +2666,9 @@ impl StrataApp {
             ).clicked() {
                 let addr = self.settings.addr.trim().to_string();
                 if http_post_unload(&addr) {
-                    self.status = "unload requested — model frees after any running request finishes".into();
+                    self.unload_pending = true;
+                    self.unload_requested_at = Some(std::time::Instant::now());
+                    self.status = "unload requested — waiting for confirmation…".into();
                 } else {
                     self.status = "could not reach the server to unload".into();
                 }
