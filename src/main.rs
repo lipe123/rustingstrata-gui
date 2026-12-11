@@ -85,6 +85,9 @@ struct Settings {
     /// Lower it when acceptance is poor — long drafts waste verification steps.
     #[serde(default)]
     spec_draft_n_max: u32,
+    /// Prefill chunk size (--chunk): "auto"/empty = engine default; "dynamic" or a token count.
+    #[serde(default)]
+    chunk: String,
     // calibrate defaults
     cal_ctx: u32,
     cal_kv: String,
@@ -140,6 +143,7 @@ impl Default for Settings {
             mtp_drafts: 0,
             spec_type: String::new(),
             spec_draft_n_max: 0,
+            chunk: String::new(),
             cal_ctx: 4096,
             cal_kv: "q8".into(),
             cal_backend: "vulkan".into(),
@@ -1857,6 +1861,10 @@ impl StrataApp {
                     cmd.arg("--prompt-cache").arg(format!("{}/", dir.display()));
                 }
             }
+            let chunk = s.chunk.trim();
+            if !chunk.is_empty() && chunk != "auto" {
+                cmd.arg("--chunk").arg(chunk);
+            }
             if s.pretty {
                 cmd.arg("--pretty");
             }
@@ -2590,6 +2598,20 @@ impl StrataApp {
                 ui.label("");
                 ui.label("");
                 ui.end_row();
+            help_label(ui, "prefill chunk", "Prefill chunk size in tokens (engine --chunk). Larger chunks improve GPU utilization during prompt processing; 'dynamic' uses the prompt's own buffer in the expert arena. Empty/auto = engine default (calibrated, else 4096).");
+            Self::combo_choice(ui, "srv_chunk", &mut s.chunk, &["auto", "dynamic", "2048", "4096", "8192", "16384"]);
+            ui.label("");
+            ui.label("");
+            ui.end_row();
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            help_label(ui, "warm start", "Persistent disk cache (--prompt-cache) so long conversations skip the multi-minute cold re-prefill after restarts, model switches or idle unload. Stored under Cache home; delete that folder to clear it.");
+            ui.checkbox(&mut s.prompt_cache, "");
+        });
+        if s.prompt_cache && !s.cache_home.trim().is_empty() {
+            ui.label(egui::RichText::new(format!("  cache -> {}/prompt_cache", s.cache_home.trim())).small().weak());
+        }
             });
         ui.add_space(6.0);
 
@@ -3439,15 +3461,6 @@ impl StrataApp {
             }
         });
         ui.add_space(6.0);
-
-        // KV warm start — persistent prompt cache across restarts/model switches.
-        ui.horizontal(|ui| {
-            if ui.checkbox(&mut self.settings.prompt_cache, "Warm-start KV cache (--prompt-cache)").changed() {
-                dirty = true;
-            }
-        });
-
-        ui.add_space(4.0);
         ui.separator();
         ui.label("The engine will write:");
         ui.label(format!(
@@ -3462,12 +3475,6 @@ impl StrataApp {
             "  models (read via --models-dir) → {}",
             self.settings.models_dir
         ));
-        if self.settings.prompt_cache {
-            ui.label(format!(
-                "  KV warm-start cache → {}\\prompt_cache",
-                self.settings.cache_home
-            ));
-        }
         ui.add_space(10.0);
 
         if ui.button("Save settings").clicked() {
