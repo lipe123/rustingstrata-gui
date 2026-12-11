@@ -42,6 +42,11 @@ struct Settings {
     data_home: String,
     /// XDG_CACHE_HOME for engine children: tuning files, routing profiles, calibrate/.
     cache_home: String,
+    /// Persistent KV warm start (--prompt-cache): conversation KV survives restarts, model
+    /// switches and idle unloads — no multi-minute cold re-prefill after those events.
+    /// Stored in <cache_home>\prompt_cache (auto-created); delete the folder to clear it.
+    #[serde(default = "default_true")]
+    prompt_cache: bool,
     // server defaults
     ctx: u32,
     kv: String,
@@ -112,6 +117,7 @@ impl Default for Settings {
             last_model: String::new(),
             data_home: r"F:\RustingStrata\data".into(),
             cache_home: r"F:\RustingStrata\data".into(),
+        prompt_cache: true,
             ctx: 131072,
             kv: "q8".into(),
             backend: "vulkan".into(),
@@ -453,7 +459,15 @@ fn kv_options(engine_version: &str) -> Vec<&'static str> {
         v.push("turbo3");
     }
     v.push("q2");
+    // Wider turbo family landed with engine 1.8.2; older engines reject these values.
+    if engine_ver_at_least(engine_version, 1, 8, 2) {
+        v.extend(["turbo4", "turbo4-3", "turbo4-2", "turbo2", "turbo3-2"]);
+    }
     v
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// "131072" -> "128k", "1048576" -> "1M"; anything else stays a plain number.
@@ -1837,6 +1851,12 @@ impl StrataApp {
             if s.auto_unload > 0 {
                 cmd.arg("--auto-unload").arg(s.auto_unload.to_string());
             }
+            if s.prompt_cache && !s.cache_home.trim().is_empty() {
+                let dir = Path::new(s.cache_home.trim()).join("prompt_cache");
+                if std::fs::create_dir_all(&dir).is_ok() {
+                    cmd.arg("--prompt-cache").arg(format!("{}/", dir.display()));
+                }
+            }
             if s.pretty {
                 cmd.arg("--pretty");
             }
@@ -2464,7 +2484,7 @@ impl StrataApp {
             .show(ui, |ui| {
                 help_label(ui, "ctx", "Maximum context window in tokens (--ctx). Bigger windows hold more conversation, but the KV cache grows with them — at 262144 with q4 kv that's already a serious memory commitment.");
                 Self::ctx_combo(ui, "srv_ctx", &mut s.ctx, model_max);
-                help_label(ui, "kv", "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/turbo3/q2 save more but hurt long-context quality. turbo3 = real 3-bit layout, needs engine 1.8.1+ (CUDA/Vulkan).");
+                help_label(ui, "kv", "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/q2 and the turbo modes save more memory but trade quality at depth. turbo3 needs engine 1.8.1+; the wider turbo set (turbo2, turbo3-2, turbo4, turbo4-2, turbo4-3) needs 1.8.2+. All CUDA/Vulkan.");
                 Self::combo_choice(ui, "srv_kv", &mut s.kv, &kv_opts);
                 help_label(ui, "backend", "Compute backend (--backend). vulkan is what works on your RX 9070 XT; cuda/hip need those SDKs; auto picks the best available.");
                 Self::combo_choice(ui, "srv_backend", &mut s.backend, &["auto", "cuda", "vulkan", "hip"]);
@@ -2761,7 +2781,7 @@ impl StrataApp {
             .show(ui, |ui| {
                 help_label(ui, "ctx", "GPU context length used while measuring, and assumed for the results (--ctx — same idea as the server tab, but for calibration runs).");
                 Self::ctx_combo(ui, "cal_ctx", &mut s.cal_ctx, model_max);
-                help_label(ui, "kv", "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/turbo3/q2 save more but hurt long-context quality. turbo3 = real 3-bit layout, needs engine 1.8.1+ (CUDA/Vulkan).");
+                help_label(ui, "kv", "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/q2 and the turbo modes save more memory but trade quality at depth. turbo3 needs engine 1.8.1+; the wider turbo set (turbo2, turbo3-2, turbo4, turbo4-2, turbo4-3) needs 1.8.2+. All CUDA/Vulkan.");
                 Self::combo_choice(ui, "cal_kv", &mut s.cal_kv, &kv_opts);
                 help_label(ui, "backend", "Compute backend (--backend). vulkan is what works on your RX 9070 XT; cuda/hip need those SDKs; auto picks the best available.");
                 Self::combo_choice(ui, "cal_backend", &mut s.cal_backend, &["auto", "cuda", "vulkan", "hip"]);
@@ -3418,8 +3438,16 @@ impl StrataApp {
                 }
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
+        // KV warm start — persistent prompt cache across restarts/model switches.
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut self.settings.prompt_cache, "Warm-start KV cache (--prompt-cache)").changed() {
+                dirty = true;
+            }
+        });
+
+        ui.add_space(4.0);
         ui.separator();
         ui.label("The engine will write:");
         ui.label(format!(
@@ -3434,6 +3462,12 @@ impl StrataApp {
             "  models (read via --models-dir) → {}",
             self.settings.models_dir
         ));
+        if self.settings.prompt_cache {
+            ui.label(format!(
+                "  KV warm-start cache → {}\\prompt_cache",
+                self.settings.cache_home
+            ));
+        }
         ui.add_space(10.0);
 
         if ui.button("Save settings").clicked() {
