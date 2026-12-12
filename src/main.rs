@@ -114,6 +114,21 @@ struct Settings {
     bench_ctx: u32,
     bench_backend: String,
     bench_gpu: bool,
+    /// MTP drafts per step for bench runs (--mtp N). None = engine default; Some(0) = force off.
+    #[serde(default)]
+    bench_mtp: Option<u32>,
+    /// KV cache format for bench runs (--kv); empty normalizes to f16 (engine default).
+    #[serde(default)]
+    bench_kv: String,
+    /// Prefill chunk override for bench runs (--chunk); empty/"auto" = engine default.
+    #[serde(default)]
+    bench_chunk: String,
+    /// Compute missing experts on CPU during prefill in bench runs (--prefill-cpu).
+    #[serde(default)]
+    bench_prefill_cpu: bool,
+    /// Fixed CPU share of missing prefill experts for bench (0.0–1.0); None = engine adapts.
+    #[serde(default)]
+    bench_cpu_frac: Option<f64>,
     // Downloads tab
     dl_query: String,
     dl_repo_sel: String,
@@ -172,6 +187,11 @@ impl Default for Settings {
             bench_ctx: 8192,
             bench_backend: "vulkan".into(),
             bench_gpu: true,
+            bench_mtp: None,
+            bench_kv: "f16".into(),
+            bench_chunk: String::new(),
+            bench_prefill_cpu: false,
+            bench_cpu_frac: None,
             dl_query: "Qwen4-35B-A3B".into(),
             dl_repo_sel: String::new(),
             dl_quant: "(all)".into(),
@@ -2104,16 +2124,82 @@ impl StrataApp {
             if s.bench_gpu {
                 cmd.arg("--gpu");
             }
+            // MTP: explicit draft count from the Bench tab (0 = force off), or a picked
+            // head file implying --mtp — same resolution as the server tab.
+            let head_rel = s.mtp_head_file.trim();
+            let head_path = if head_rel.is_empty() || head_rel == "(off)" {
+                None
+            } else {
+                let p = std::path::Path::new(&s.models_dir).join(head_rel);
+                if p.is_file() { Some(p) } else { None }
+            };
+            if let Some(n) = s.bench_mtp {
+                cmd.arg("--mtp").arg(n.to_string());
+            } else if head_path.is_some() {
+                cmd.arg("--mtp");
+            }
+            if let Some(hp) = &head_path {
+                cmd.arg("--mtp-model").arg(hp);
+            }
+            let kv = s.bench_kv.trim();
+            let kv = if kv.is_empty() { "f16" } else { kv };
+            cmd.arg("--kv").arg(kv);
+            let chunk = s.bench_chunk.trim();
+            if !chunk.is_empty() && chunk != "auto" {
+                cmd.arg("--chunk").arg(chunk);
+            }
+            if s.bench_prefill_cpu {
+                cmd.arg("--prefill-cpu");
+            }
+            if let Some(f) = s.bench_cpu_frac {
+                cmd.arg("--cpu-frac").arg(format!("{f:.2}"));
+            }
+            if s.kv_host {
+                // Same KV→RAM offload switch as the Server tab — shared state, so a
+                // bench A/B here also changes what a server start would do.
+                cmd.env("STRATA_KV_HOST", "all");
+            }
             if s.threads > 0 {
                 cmd.arg("--threads").arg(s.threads.to_string());
             }
             apply_env(&mut cmd, s);
             cmd
         };
+        let flag_note = {
+            let s = &self.settings;
+            let mut v: Vec<String> = Vec::new();
+            if let Some(n) = s.bench_mtp {
+                v.push(format!("--mtp {n}"));
+            } else if !s.mtp_head_file.trim().is_empty() && s.mtp_head_file.trim() != "(off)" {
+                v.push("--mtp (head file)".into());
+            }
+            let kv = s.bench_kv.trim();
+            if !kv.is_empty() && kv != "f16" {
+                v.push(format!("kv {kv}"));
+            }
+            let chunk = s.bench_chunk.trim();
+            if !chunk.is_empty() && chunk != "auto" {
+                v.push(format!("chunk {chunk}"));
+            }
+            if s.bench_prefill_cpu {
+                v.push("--prefill-cpu".into());
+            }
+            if let Some(f) = s.bench_cpu_frac {
+                v.push(format!("--cpu-frac {f:.2}"));
+            }
+            if s.kv_host {
+                v.push("kv→RAM".into());
+            }
+            if v.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", v.join(", "))
+            }
+        };
         match ProcRunner::spawn(cmd, true) {
             Ok(r) => {
                 self.bench = r;
-                self.status = format!("benching {}…", model.name);
+                self.status = format!("benching {}{flag_note}…", model.name);
             }
             Err(e) => self.status = format!("failed to start bench: {e}"),
         }
@@ -3048,7 +3134,12 @@ impl StrataApp {
         ui.add_space(6.0);
 
         let model_max = self.selected_ctx_limit();
+        let kv_opts = kv_options(&self.engine_version);
         let s = &mut self.settings;
+        // Older configs predate this field — normalize so the combo always has a valid pick.
+        if s.bench_kv.trim().is_empty() {
+            s.bench_kv = "f16".into();
+        }
         egui::Grid::new("bench_opts")
             .num_columns(6)
             .spacing([14.0, 6.0])
@@ -3067,6 +3158,29 @@ impl StrataApp {
                 Self::combo_choice(ui, "bench_backend", &mut s.bench_backend, &["auto", "cuda", "vulkan", "hip"]);
                 help_label(ui, "GPU", "Offload the model to the GPU (--gpu). Without it everything runs on CPU — dramatically slower.");
                 ui.checkbox(&mut s.bench_gpu, "");
+                ui.end_row();
+
+                help_label(ui, "MTP drafts", "--mtp N: speculative decoding with the model's MTP head, N drafts per step. Empty = engine default (calibrated, else off); 0 = force off for a clean baseline. A picked MTP head file (Server tab) is passed as --mtp-model automatically.");
+                let mut mtp_str = s.bench_mtp.map(|n| n.to_string()).unwrap_or_default();
+                if ui.add(egui::TextEdit::singleline(&mut mtp_str).desired_width(60.0)).changed() {
+                    let t = mtp_str.trim().to_string();
+                    s.bench_mtp = if t.is_empty() { None } else { t.parse::<u32>().ok() };
+                }
+                help_label(ui, "kv cache", "KV-cache quantization for the run (--kv): q8 ≈ half the memory of f16; q4/q2 and the turbo modes save more but trade quality. Compare speed across formats.");
+                Self::combo_choice(ui, "bench_kv", &mut s.bench_kv, &kv_opts);
+                help_label(ui, "chunk", "Prefill chunk in tokens (--chunk). Empty/auto = engine default (calibrated, else 4096); 'dynamic' or a count like 2048.");
+                ui.add(egui::TextEdit::singleline(&mut s.bench_chunk).desired_width(80.0));
+                ui.end_row();
+
+                help_label(ui, "prefill cpu", "--prefill-cpu: compute experts missing from VRAM on CPU during prefill. Can change prompt numerics.");
+                ui.checkbox(&mut s.bench_prefill_cpu, "");
+                help_label(ui, "cpu frac", "Fixed CPU share of missing prefill experts 0.0–1.0 (--cpu-frac). Empty = engine adapts automatically.");
+                let mut cf_str = s.bench_cpu_frac.map(|f| format!("{:.2}", f)).unwrap_or_default();
+                if ui.add(egui::TextEdit::singleline(&mut cf_str).desired_width(60.0)).changed() {
+                    s.bench_cpu_frac = cf_str.trim().parse::<f64>().ok();
+                }
+                help_label(ui, "kv → RAM", "Same switch as the Server tab (STRATA_KV_HOST=all): KV cache lives in host RAM, freed VRAM goes to expert slots. Shared state — toggling here also affects server starts.");
+                ui.checkbox(&mut s.kv_host, "");
                 ui.end_row();
             });
         ui.add_space(6.0);
