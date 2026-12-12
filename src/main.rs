@@ -94,6 +94,13 @@ struct Settings {
     /// Compute missing experts on CPU during prefill (can change numerics).
     #[serde(default)]
     cal_prefill_cpu: bool,
+    /// Keep KV cache in host RAM instead of VRAM (STRATA_KV_HOST=all env var).
+    #[serde(default)]
+    kv_host: bool,
+    /// Full path to a hiprtc*.dll override (STRATA_HIPRTC) for ROCm/TheRock dists
+    /// newer than the engine's built-in probe list. Empty = engine default probing.
+    #[serde(default)]
+    hiprtc_path: String,
     // calibrate defaults
     cal_ctx: u32,
     cal_kv: String,
@@ -152,6 +159,8 @@ impl Default for Settings {
             chunk: String::new(),
             cal_cpu_frac: None,
             cal_prefill_cpu: false,
+            kv_host: false,
+            hiprtc_path: String::new(),
             cal_ctx: 4096,
             cal_kv: "q8".into(),
             cal_backend: "vulkan".into(),
@@ -248,6 +257,9 @@ fn apply_env(cmd: &mut Command, s: &Settings) {
     }
     if !s.api_key.trim().is_empty() {
         cmd.env("STRATA_API_KEY", s.api_key.trim());
+    }
+    if !s.hiprtc_path.trim().is_empty() {
+        cmd.env("STRATA_HIPRTC", s.hiprtc_path.trim());
     }
 }
 
@@ -1932,6 +1944,10 @@ impl StrataApp {
                     }
                 }
             }
+            if s.kv_host {
+                // KV cache layers live in host RAM; the freed VRAM goes to expert slots.
+                cmd.env("STRATA_KV_HOST", "all");
+            }
             apply_env(&mut cmd, s);
             cmd
         };
@@ -1940,7 +1956,8 @@ impl StrataApp {
         match ProcRunner::spawn(cmd, false) {
             Ok(r) => {
                 self.server = r;
-                self.status = format!("server starting: {} ({})", model.name, engine.display());
+                let kv_note = if self.settings.kv_host { " — STRATA_KV_HOST=all" } else { "" };
+                self.status = format!("server starting: {} ({}{})", model.name, engine.display(), kv_note);
             }
             Err(e) => self.status = format!("failed to start server: {e}"),
         }
@@ -1992,10 +2009,25 @@ impl StrataApp {
             apply_env(&mut cmd, s);
             cmd
         };
+        let flag_note = {
+            let s = &self.settings;
+            let mut v: Vec<String> = Vec::new();
+            if s.cal_prefill_cpu {
+                v.push("--prefill-cpu".into());
+            }
+            if let Some(f) = s.cal_cpu_frac {
+                v.push(format!("--cpu-frac {f:.2}"));
+            }
+            if v.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", v.join(", "))
+            }
+        };
         match ProcRunner::spawn(cmd, true) {
             Ok(r) => {
                 self.calib = r;
-                self.status = format!("calibrating {} — this benchmarks the model, it can take minutes", model.name);
+                self.status = format!("calibrating {}{flag_note} — this benchmarks the model, it can take minutes", model.name);
             }
             Err(e) => self.status = format!("failed to start calibration: {e}"),
         }
@@ -2577,6 +2609,13 @@ impl StrataApp {
                 ui.label("");
                 ui.end_row();
 
+                help_label(ui, "kv → RAM", "Keep the KV cache of every attention layer in host RAM instead of VRAM (STRATA_KV_HOST=all); the freed VRAM goes to expert slots. The engine's docs tie this to its CUDA path — on Vulkan it may be ignored; toggle it and compare speeds to test.");
+                ui.checkbox(&mut s.kv_host, "");
+                ui.label("");
+                ui.label("");
+                ui.label("");
+                ui.end_row();
+
                 help_label(ui, "MTP spec decode", "--mtp: speculative decoding with the model's MTP draft head — faster decode, identical output. Built-in head, or pick a sidecar GGUF below.");
                 ui.checkbox(&mut s.mtp, "");
                 help_label(ui, "drafts/step (0 = auto)", "Tokens --mtp drafts per step; 0 lets the engine use its calibrated default.");
@@ -2653,6 +2692,49 @@ impl StrataApp {
             ui.label(egui::RichText::new(format!("  cache -> {}/prompt_cache", s.cache_home.trim())).small().weak());
         }
             });
+        ui.add_space(6.0);
+
+        // HIP RTC dll override — own full-width row: paths are long and need a browse button
+        ui.horizontal(|ui| {
+            help_label(ui, "HIP RTC dll", "Full path to a hiprtc*.dll when your ROCm/TheRock dist is newer than the engine's built-in probe list (TheRock 10.x ships hiprtc0717.dll, the engine probes ≤0702). Passed as STRATA_HIPRTC to every engine launch. Empty = engine default probing.");
+            ui.add(egui::TextEdit::singleline(&mut self.settings.hiprtc_path).desired_width(430.0));
+            if ui.button("Browse…").clicked() {
+                if let Some(d) = rfd::FileDialog::new()
+                    .set_title("Choose the ROCm/TheRock bin folder (contains hiprtc*.dll)")
+                    .pick_folder()
+                {
+                    // auto-detect: highest-versioned hiprtc*.dll in the folder, builtins excluded
+                    let mut best: Option<(u64, std::path::PathBuf)> = None;
+                    if let Ok(rd) = std::fs::read_dir(&d) {
+                        for e in rd.flatten() {
+                            let p = e.path();
+                            let name = p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_lowercase())
+                                .unwrap_or_default();
+                            if !name.starts_with("hiprtc")
+                                || !name.ends_with(".dll")
+                                || name.contains("builtins")
+                            {
+                                continue;
+                            }
+                            let v: u64 = name[6..name.len() - 4].parse().unwrap_or(0);
+                            if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) {
+                                best = Some((v, p));
+                            }
+                        }
+                    }
+                    match best {
+                        Some((_, p)) => {
+                            self.settings.hiprtc_path = p.to_string_lossy().to_string();
+                            self.save_settings();
+                            self.status = format!("HIP RTC dll → {}", self.settings.hiprtc_path);
+                        }
+                        None => self.status = format!("no hiprtc*.dll found in {}", d.display()),
+                    }
+                }
+            }
+        });
         ui.add_space(6.0);
 
         // action buttons
