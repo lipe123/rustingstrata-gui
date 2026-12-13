@@ -679,6 +679,22 @@ struct StatsSnap {
     device: String,
     /// System RAM total in bytes (context for AI advice).
     ram_total: u64,
+    /// Completed requests newest-first — one row each in the performance table.
+    recent_reqs: Vec<ReqRow>,
+}
+
+/// One completed request from the engine's `recent[]` ring (it keeps the last 40).
+/// Rates are derived at render time with the same guards as the poller's
+/// last-request figures, so a row and the summary above can never disagree.
+#[derive(Clone)]
+struct ReqRow {
+    /// Unix seconds when the request finished.
+    at: u64,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    completion_tokens: u64,
+    decode_ms: f64,
+    prefill_ms: f64,
 }
 
 fn json_u64(v: &serde_json::Value, k: &str) -> u64 {
@@ -779,6 +795,24 @@ fn stats_poll_loop(addr: Arc<Mutex<String>>, tx: Sender<Option<StatsSnap>>) {
                 }
             }
         }
+        // Per-request rows for the performance table, newest first (engine order is oldest-first).
+        let recent_reqs: Vec<ReqRow> = v
+            .get("recent")
+            .and_then(|r| r.as_array())
+            .map(|a| {
+                a.iter()
+                    .rev()
+                    .map(|e| ReqRow {
+                        at: json_u64(e, "at"),
+                        prompt_tokens: json_u64(e, "prompt_tokens"),
+                        cached_tokens: json_u64(e, "cached_tokens"),
+                        completion_tokens: json_u64(e, "completion_tokens"),
+                        decode_ms: e.get("decode_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                        prefill_ms: e.get("prefill_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         // Live decode rate: delta of live_tokens between samples while busy.
         let mut live_decode = 0.0f64;
         if busy > 0 {
@@ -824,6 +858,7 @@ fn stats_poll_loop(addr: Arc<Mutex<String>>, tx: Sender<Option<StatsSnap>>) {
             vram_total,
             device,
             ram_total,
+            recent_reqs,
         };
         if tx.send(Some(snap)).is_err() {
             return; // GUI gone — stop polling.
@@ -2942,6 +2977,61 @@ impl StrataApp {
                         .color(egui::Color32::GRAY),
                     );
                 });
+                // PER-REQUEST TABLE (owner, 2026-12-12): one row per completed request with its
+                // tokens in/out and both rates. Same guards as the summary above — a KV-cache hit
+                // makes prefill_ms ~0 and the raw rate nonsense, so those rows show "—".
+                if !st.recent_reqs.is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(230.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("req_perf_table")
+                                .num_columns(5)
+                                .spacing([22.0, 3.0])
+                                .show(ui, |ui| {
+                                    for h in ["time", "in", "out", "decode tok/s", "prefill tok/s"] {
+                                        ui.colored_label(egui::Color32::GRAY, egui::RichText::new(h).small());
+                                    }
+                                    ui.end_row();
+                                    for r in &st.recent_reqs {
+                                        let when = chrono::DateTime::<chrono::Local>::from(
+                                            std::time::UNIX_EPOCH + Duration::from_secs(r.at),
+                                        )
+                                        .format("%H:%M:%S")
+                                        .to_string();
+                                        ui.label(when);
+                                        // IN: the whole prompt; when part of it was a cache hit, name
+                                        // the new tokens the prefill rate is computed from.
+                                        let uncached = r.prompt_tokens.saturating_sub(r.cached_tokens);
+                                        let inp = if uncached < r.prompt_tokens {
+                                            format!("{} (+{} new)", r.prompt_tokens, uncached)
+                                        } else {
+                                            format!("{}", r.prompt_tokens)
+                                        };
+                                        ui.label(inp);
+                                        ui.label(format!("{}", r.completion_tokens));
+                                        let dec = if r.decode_ms > 1.0 {
+                                            format!("{:.1}", r.completion_tokens as f64 / (r.decode_ms / 1000.0))
+                                        } else {
+                                            "—".to_string()
+                                        };
+                                        ui.label(dec);
+                                        let pre = if r.prefill_ms >= 5.0 && uncached >= 16 {
+                                            let rate = uncached as f64 / (r.prefill_ms / 1000.0);
+                                            if rate <= 20_000.0 {
+                                                format!("{:.0}", rate)
+                                            } else {
+                                                "—".to_string()
+                                            }
+                                        } else {
+                                            "—".to_string()
+                                        };
+                                        ui.label(pre);
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                }
             });
             ui.add_space(6.0);
         }
