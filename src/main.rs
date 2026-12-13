@@ -695,6 +695,9 @@ struct ReqRow {
     completion_tokens: u64,
     decode_ms: f64,
     prefill_ms: f64,
+    /// Speculative-draft acceptance for this request (accepted/proposed %), derived by the
+    /// poller from cumulative-counter deltas — None when unknown or nothing was proposed.
+    hit_pct: Option<f64>,
 }
 
 fn json_u64(v: &serde_json::Value, k: &str) -> u64 {
@@ -755,6 +758,14 @@ fn fetch_engine_version(engine: &Path) -> String {
 /// UI thread — worst case this thread blocks on its own read timeout.
 fn stats_poll_loop(addr: Arc<Mutex<String>>, tx: Sender<Option<StatsSnap>>) {
     let mut prev: Option<(Instant, u64)> = None;
+    // Per-request draft-hit attribution state. /api/stats exposes only the cumulative
+    // (proposed, accepted) drafts pair; serve.rs derives per-request numbers from deltas of
+    // those counters around each request — same trick here. Exact while one request runs at a
+    // time (parallel=1); with higher parallelism a window's delta is the blended rate of all
+    // requests that completed inside it. Keyed by (at, prompt_tokens, completion_tokens).
+    let mut hit_by_key: std::collections::HashMap<(u64, u64, u64), f64> = Default::default();
+    let mut prev_newest: Option<(u64, u64, u64)> = None;
+    let mut base_drafts: Option<(u64, u64)> = None;
     loop {
         let target = addr.lock().map(|a| a.clone()).unwrap_or_default();
         let Some(v) = http_get_stats(&target) else {
@@ -796,23 +807,53 @@ fn stats_poll_loop(addr: Arc<Mutex<String>>, tx: Sender<Option<StatsSnap>>) {
             }
         }
         // Per-request rows for the performance table, newest first (engine order is oldest-first).
-        let recent_reqs: Vec<ReqRow> = v
-            .get("recent")
-            .and_then(|r| r.as_array())
-            .map(|a| {
-                a.iter()
-                    .rev()
-                    .map(|e| ReqRow {
-                        at: json_u64(e, "at"),
-                        prompt_tokens: json_u64(e, "prompt_tokens"),
-                        cached_tokens: json_u64(e, "cached_tokens"),
-                        completion_tokens: json_u64(e, "completion_tokens"),
-                        decode_ms: e.get("decode_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                        prefill_ms: e.get("prefill_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
-                    })
-                    .collect()
+        let arr = v.get("recent").and_then(|r| r.as_array()).cloned().unwrap_or_default();
+        let key_of = |e: &serde_json::Value| {
+            (json_u64(e, "at"), json_u64(e, "prompt_tokens"), json_u64(e, "completion_tokens"))
+        };
+        // Draft-hit attribution: a new completion since the last poll means the cumulative
+        // drafts delta since then belongs to that request; re-baseline either way. A counter
+        // decrease (engine restart / model reload) skips attribution and just re-baselines.
+        if let Some(newest) = arr.last() {
+            let key = key_of(newest);
+            let cur: Option<(u64, u64)> = v
+                .get("drafts")
+                .and_then(|d| d.as_array())
+                .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)));
+            let pk = prev_newest; // tuples of u64 are Copy — no borrow across the match
+            match (pk, cur) {
+                (None, _) => base_drafts = cur,
+                (Some(k0), _) if k0 != key => {
+                    if let (Some(base), Some(c)) = (base_drafts, cur) {
+                        if c.0 >= base.0 && c.1 <= c.0 {
+                            let dp = c.0 - base.0;
+                            let da = c.1.saturating_sub(base.1);
+                            if dp > 0 && da <= dp {
+                                hit_by_key.insert(key, da as f64 * 100.0 / dp as f64);
+                            }
+                        }
+                    }
+                    base_drafts = cur;
+                }
+                (Some(_), _) => {}
+            }
+            prev_newest = Some(key);
+        }
+        let live_keys: std::collections::HashSet<(u64, u64, u64)> = arr.iter().map(key_of).collect();
+        hit_by_key.retain(|k, _| live_keys.contains(k));
+        let recent_reqs: Vec<ReqRow> = arr
+            .iter()
+            .rev()
+            .map(|e| ReqRow {
+                at: json_u64(e, "at"),
+                prompt_tokens: json_u64(e, "prompt_tokens"),
+                cached_tokens: json_u64(e, "cached_tokens"),
+                completion_tokens: json_u64(e, "completion_tokens"),
+                decode_ms: e.get("decode_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                prefill_ms: e.get("prefill_ms").and_then(|x| x.as_f64()).unwrap_or(0.0),
+                hit_pct: hit_by_key.get(&key_of(e)).copied(),
             })
-            .unwrap_or_default();
+            .collect();
         // Live decode rate: delta of live_tokens between samples while busy.
         let mut live_decode = 0.0f64;
         if busy > 0 {
@@ -2986,10 +3027,10 @@ impl StrataApp {
                         .max_height(230.0)
                         .show(ui, |ui| {
                             egui::Grid::new("req_perf_table")
-                                .num_columns(5)
+                                .num_columns(6)
                                 .spacing([22.0, 3.0])
                                 .show(ui, |ui| {
-                                    for h in ["time", "in", "out", "decode tok/s", "prefill tok/s"] {
+                                    for h in ["time", "in", "out", "decode tok/s", "prefill tok/s", "hit %"] {
                                         ui.colored_label(egui::Color32::GRAY, egui::RichText::new(h).small());
                                     }
                                     ui.end_row();
@@ -3027,6 +3068,13 @@ impl StrataApp {
                                             "—".to_string()
                                         };
                                         ui.label(pre);
+                                        // Draft-hit % for this request (poller-derived; "—" when the
+                                        // row predates the GUI connecting or nothing was proposed).
+                                        let hit = match r.hit_pct {
+                                            Some(h) => format!("{:.0}%", h),
+                                            None => "—".to_string(),
+                                        };
+                                        ui.label(hit);
                                         ui.end_row();
                                     }
                                 });
