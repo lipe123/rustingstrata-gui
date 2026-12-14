@@ -88,6 +88,9 @@ struct Settings {
     /// Prefill chunk size (--chunk): "auto"/empty = engine default; "dynamic" or a token count.
     #[serde(default)]
     chunk: String,
+    /// Build prompts with the model's own Jinja chat template (--jinja); needs engine >= 1.8.4.
+    #[serde(default)]
+    jinja: bool,
     /// CPU share of missing prefill experts (0.0–1.0). None = engine default (adapts).
     #[serde(default)]
     cal_cpu_frac: Option<f64>,
@@ -172,6 +175,7 @@ impl Default for Settings {
             spec_type: String::new(),
             spec_draft_n_max: 0,
             chunk: String::new(),
+            jinja: false,
             cal_cpu_frac: None,
             cal_prefill_cpu: false,
             kv_host: false,
@@ -2043,6 +2047,10 @@ impl StrataApp {
             if !chunk.is_empty() && chunk != "auto" {
                 cmd.arg("--chunk").arg(chunk);
             }
+            // Jinja prompt building needs engine >= 1.8.4; older engines reject the flag at startup.
+            if s.jinja && engine_ver_at_least(&self.engine_version, 1, 8, 4) {
+                cmd.arg("--jinja");
+            }
             if s.pretty {
                 cmd.arg("--pretty");
             }
@@ -2942,6 +2950,24 @@ impl StrataApp {
             ui.label(egui::RichText::new(format!("  cache -> {}/prompt_cache", s.cache_home.trim())).small().weak());
         }
             });
+        // Jinja prompt building (engine >= 1.8.4) — outside the options grid so the
+        // toggle can save on change (grid rows only borrow settings, they never persist).
+        let mut jinja_changed = false;
+        if engine_ver_at_least(&self.engine_version, 1, 8, 4) {
+            ui.horizontal(|ui| {
+                help_label(ui, "jinja template", "--jinja: build prompts with the model's own Jinja chat template exactly as written in the GGUF, through the Jinja engine instead of the built-in renderer. Tool calls and thinking still follow the model family's format. Off = built-in renderer.");
+                if ui.checkbox(&mut self.settings.jinja, "").changed() {
+                    jinja_changed = true;
+                }
+            });
+        }
+        if jinja_changed {
+            self.save_settings();
+            self.status = format!(
+                "jinja template -> {}",
+                if self.settings.jinja { "on" } else { "off" }
+            );
+        }
         ui.add_space(6.0);
 
         // HIP RTC dll override — own full-width row: paths are long and need a browse button
