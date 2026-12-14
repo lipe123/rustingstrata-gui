@@ -51,6 +51,12 @@ struct Settings {
     // server defaults
     ctx: u32,
     kv: String,
+    /// K cache type override (--k); "(same as KV)" = follow the unified kv setting.
+    #[serde(default = "default_kv_same")]
+    kv_k: String,
+    /// V cache type override (--v); same semantics as kv_k. Engine --k/--v since 1.4.0.
+    #[serde(default = "default_kv_same")]
+    kv_v: String,
     backend: String,
     gpu: bool,
     parallel: u32,
@@ -155,6 +161,8 @@ impl Default for Settings {
         prompt_cache: true,
             ctx: 131072,
             kv: "q8".into(),
+            kv_k: KV_SAME.into(),
+            kv_v: KV_SAME.into(),
             backend: "vulkan".into(),
             gpu: true,
             parallel: 1,
@@ -512,6 +520,25 @@ fn kv_options(engine_version: &str) -> Vec<&'static str> {
     if engine_ver_at_least(engine_version, 1, 8, 2) {
         v.extend(["turbo4", "turbo4-3", "turbo4-2", "turbo2", "turbo3-2"]);
     }
+    v
+}
+
+/// Sentinel for "no override" in the K/V half dropdowns. Stored literally so a
+/// closed combo always shows something meaningful, and configs saved before the
+/// fields existed deserialize to it via `default_kv_same` (no phantom unsaved
+/// changes on first launch).
+const KV_SAME: &str = "(same as KV)";
+
+fn default_kv_same() -> String {
+    KV_SAME.to_string()
+}
+
+/// Single-half types for --k / --v. The engine takes single types only here —
+/// composite K-V names (turbo4-3 & co.) belong to --kv alone. Supported since
+/// engine 1.4.0 ("--k/--v to give K and V their own types", release notes).
+fn kv_half_options() -> Vec<&'static str> {
+    let mut v = vec![KV_SAME];
+    v.extend(["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"]);
     v
 }
 
@@ -2075,6 +2102,14 @@ impl StrataApp {
                 .arg(&s.backend)
                 .arg("--addr")
                 .arg(&s.addr);
+            // K/V half overrides: passed only when set to a real type; the engine
+            // has --k/--v since 1.4.0 and the UI gates the rows on the probed version.
+            if !s.kv_k.trim().is_empty() && s.kv_k.trim() != KV_SAME {
+                cmd.arg("--k").arg(s.kv_k.trim());
+            }
+            if !s.kv_v.trim().is_empty() && s.kv_v.trim() != KV_SAME {
+                cmd.arg("--v").arg(s.kv_v.trim());
+            }
             if s.gpu {
                 cmd.arg("--gpu");
             }
@@ -2912,6 +2947,10 @@ impl StrataApp {
         // options
         let model_max = self.selected_ctx_limit();
         let kv_opts = kv_options(&self.engine_version);
+        // K/V split overrides (engine >= 1.4.0): each half may deviate from the
+        // unified kv setting; "(same as KV)" passes no --k/--v flag.
+        let kv_split_ok = engine_ver_at_least(&self.engine_version, 1, 4, 0);
+        let kv_half_opts = kv_half_options();
         // Sidecar lists are cached state, refreshed only by ⟳ Refresh / folder change.
         let side_mm = self.side_mm.clone();
         let side_mtp = self.side_mtp.clone();
@@ -2922,11 +2961,19 @@ impl StrataApp {
             .show(ui, |ui| {
                 help_label(ui, "ctx", "Maximum context window in tokens (--ctx). Bigger windows hold more conversation, but the KV cache grows with them — at 262144 with q4 kv that's already a serious memory commitment.");
                 Self::ctx_combo(ui, "srv_ctx", &mut s.ctx, model_max);
-                help_label(ui, "kv", "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/q2 and the turbo modes save more memory but trade quality at depth. turbo3 needs engine 1.8.1+; the wider turbo set (turbo2, turbo3-2, turbo4, turbo4-2, turbo4-3) needs 1.8.2+. All CUDA/Vulkan.");
+                help_label(ui, "kv", "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/q2 and the turbo modes save more memory but trade quality at depth. turbo3 needs engine 1.8.1+; the wider turbo set (turbo2, turbo3-2, turbo4, turbo4-2, turbo4-3) needs 1.8.2+. All CUDA/Vulkan. Composite names pair a K and a V half — the K cache / V cache rows below override each half on its own.");
                 Self::combo_choice(ui, "srv_kv", &mut s.kv, &kv_opts);
                 help_label(ui, "backend", "Compute backend (--backend). vulkan is what works on your RX 9070 XT; cuda/hip need those SDKs; auto picks the best available.");
                 Self::combo_choice(ui, "srv_backend", &mut s.backend, &["auto", "cuda", "vulkan", "hip"]);
                 ui.end_row();
+
+                if kv_split_ok {
+                    help_label(ui, "K cache", "Type for just the K (key) half of the KV cache (--k): overrides the K side of the kv setting above — e.g. q8 keys with turbo4 values. \"(same as KV)\" = no override. Engine 1.4.0+; composite names like turbo4-3 stay in the unified kv dropdown.");
+                    Self::combo_choice(ui, "srv_kv_k", &mut s.kv_k, &kv_half_opts);
+                    help_label(ui, "V cache", "Type for just the V (value) half (--v): overrides the V side of the kv setting above. \"(same as KV)\" = no override.");
+                    Self::combo_choice(ui, "srv_kv_v", &mut s.kv_v, &kv_half_opts);
+                    ui.end_row();
+                }
 
                 help_label(ui, "GPU", "Offload the model to the GPU (--gpu). Without it everything runs on CPU — dramatically slower.");
                 ui.checkbox(&mut s.gpu, "");

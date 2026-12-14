@@ -1,6 +1,6 @@
 [package]
 name = "strata-gui"
-version = "0.3.25"
+version = "0.3.26"
 edition = "2021"
 description = "Control panel for the RustingStrata inference engine"
 
