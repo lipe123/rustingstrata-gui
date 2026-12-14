@@ -4091,8 +4091,18 @@ impl StrataApp {
                     .add_filter("Executable", &["exe"])
                     .pick_file()
                 {
-                    self.settings.engine_path = p.to_string_lossy().to_string();
-                    dirty = true;
+                    // Refuse this app's own binary as the "engine": spawning it opens
+                    // another GUI window (the 2026-12-14 recursion incident). The
+                    // resolver guard already ignores such paths at runtime; refuse here
+                    // too so the field never holds a silently-ignored value.
+                    let running = std::env::current_exe().ok();
+                    if is_gui_binary(&p) || running.as_deref() == Some(p.as_path()) {
+                        self.status =
+                            "that's the GUI itself — pick the rustingstrata engine exe".into();
+                    } else {
+                        self.settings.engine_path = p.to_string_lossy().to_string();
+                        dirty = true;
+                    }
                 }
             }
         });
