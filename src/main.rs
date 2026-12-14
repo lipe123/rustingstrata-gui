@@ -8,7 +8,7 @@
 
 use eframe::egui;
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -908,11 +908,29 @@ fn stats_poll_loop(addr: Arc<Mutex<String>>, tx: Sender<Option<StatsSnap>>) {
     }
 }
 
+/// `"prog.exe" "arg one" arg2` — the server log header's command line.
+fn cmd_line_str(cmd: &Command) -> String {
+    let mut s = cmd.get_program().to_string_lossy().into_owned();
+    for a in cmd.get_args() {
+        let t = a.to_string_lossy();
+        if t.contains(' ') {
+            s.push_str(&format!(" \"{t}\""));
+        } else {
+            s.push(' ');
+            s.push_str(&t);
+        }
+    }
+    s
+}
+
 struct ProcRunner {
     child: Option<Child>,
     log: Arc<Mutex<VecDeque<String>>>,
     running: bool,
     note: String,
+    /// Server runs redirect stdout/stderr to this file (crash diagnosis);
+    /// None for piped runners (calibrate/bench/update).
+    file_log: Option<PathBuf>,
 }
 
 impl ProcRunner {
@@ -922,24 +940,61 @@ impl ProcRunner {
             log: Arc::new(Mutex::new(VecDeque::new())),
             running: false,
             note: String::new(),
+            file_log: None,
         }
     }
 
     /// `pipe_io` false detaches the child's stdio (used for the server): when
     /// this GUI process dies, a piped reader vanishes and the engine's next
     /// stdout write fails on a broken pipe — Rust panics there, which is how
-    /// the server used to die seconds after a GUI crash. Null stdio makes the
-    /// server fully independent of the GUI's lifetime.
+    /// the server used to die seconds after a GUI crash. The server's output
+    /// goes to strata-server.log next to the exe instead (truncated at each
+    /// start), so startup errors and crashes leave a trace; like null stdio,
+    /// a file handle keeps the server independent of this GUI's lifetime.
     fn spawn(mut cmd: Command, pipe_io: bool) -> std::io::Result<Self> {
         let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         #[cfg(windows)]
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
+        let mut file_log: Option<PathBuf> = None;
         if pipe_io {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         } else {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            let log_path = exe_dir().join("strata-server.log");
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+            {
+                Ok(mut f) => {
+                    // Header identifies this run: when + the full command line.
+                    // The child's inherited handles share this file's offset,
+                    // so its output appends after the header (probe-verified).
+                    let hdr = format!(
+                        "=== server start {} ===\n{}\n",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                        cmd_line_str(&cmd)
+                    );
+                    let _ = f.write_all(hdr.as_bytes());
+                    let _ = f.flush();
+                    match f.try_clone() {
+                        Ok(o) => {
+                            cmd.stdout(Stdio::from(o));
+                            cmd.stderr(Stdio::from(f));
+                            file_log = Some(log_path);
+                        }
+                        Err(_) => {
+                            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                        }
+                    }
+                }
+                Err(_) => {
+                    // A log that cannot be opened must not block the server.
+                    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                }
+            }
         }
         let mut child = cmd.spawn()?;
         if pipe_io {
@@ -955,6 +1010,7 @@ impl ProcRunner {
             log,
             running: true,
             note: "running".into(),
+            file_log,
         })
     }
 
@@ -2053,7 +2109,10 @@ impl StrataApp {
             Ok(r) => {
                 self.server = r;
                 let kv_note = if self.settings.kv_host { " — STRATA_KV_HOST=all" } else { "" };
-                self.status = format!("server starting: {} ({}{})", model.name, engine.display(), kv_note);
+                self.status = format!(
+                    "server starting: {} ({}{}) — logging to strata-server.log",
+                    model.name, engine.display(), kv_note
+                );
             }
             Err(e) => self.status = format!("failed to start server: {e}"),
         }
@@ -2413,7 +2472,36 @@ impl StrataApp {
 impl eframe::App for StrataApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let calib_finished = self.calib.tick();
-        self.server.tick();
+        let srv_finished = self.server.tick();
+        if srv_finished
+            && (self.server.note.starts_with("exited") || self.server.note.starts_with("terminated"))
+        {
+            // The server died on its own: surface why — tail of its log file.
+            let tail = self.server.file_log.as_ref().and_then(|p| {
+                std::fs::read_to_string(p).ok().map(|t| {
+                    t.lines()
+                        .rev()
+                        .filter(|l| !l.trim().is_empty())
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                })
+            });
+            self.status = match tail {
+                Some(s) if !s.is_empty() => format!(
+                    "server {} — log: {}",
+                    self.server.note,
+                    s.chars().take(300).collect::<String>()
+                ),
+                _ => format!(
+                    "server {} — see strata-server.log next to the exe",
+                    self.server.note
+                ),
+            };
+        }
         self.bench.tick();
         let upd_finished = self.upd.tick();
         if upd_finished {
