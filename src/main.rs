@@ -3163,61 +3163,81 @@ impl StrataApp {
                 // makes prefill_ms ~0 and the raw rate nonsense, so those rows show "—".
                 if !st.recent_reqs.is_empty() {
                     ui.add_space(4.0);
+                    // Pinned header + scrolling body (v0.3.23): the header row sits OUTSIDE the
+                    // ScrollArea, and header/body cells share fixed widths (COLS below), so the
+                    // columns stay aligned without a table widget. Same plausibility guards as
+                    // before — KV-cache hits show "—" for the rates.
+                    const COLS: [(&str, f32); 6] = [
+                        ("time", 58.0),
+                        ("in", 150.0),
+                        ("out", 46.0),
+                        ("decode tok/s", 88.0),
+                        ("prefill tok/s", 95.0),
+                        ("hit %", 46.0),
+                    ];
+                    ui.horizontal(|ui| {
+                        for (h, w) in COLS {
+                            ui.allocate_ui(egui::vec2(w, 15.0), |ui| {
+                                ui.colored_label(egui::Color32::GRAY, egui::RichText::new(h).small());
+                            });
+                        }
+                    });
                     egui::ScrollArea::vertical()
-                        .max_height(230.0)
+                        .id_salt("req_perf_body")
+                        .max_height(215.0)
                         .show(ui, |ui| {
-                            egui::Grid::new("req_perf_table")
-                                .num_columns(6)
-                                .spacing([22.0, 3.0])
-                                .show(ui, |ui| {
-                                    for h in ["time", "in", "out", "decode tok/s", "prefill tok/s", "hit %"] {
-                                        ui.colored_label(egui::Color32::GRAY, egui::RichText::new(h).small());
+                            for r in &st.recent_reqs {
+                                let when = chrono::DateTime::<chrono::Local>::from(
+                                    std::time::UNIX_EPOCH + Duration::from_secs(r.at),
+                                )
+                                .format("%H:%M:%S")
+                                .to_string();
+                                // IN: the whole prompt; when part of it was a cache hit, name
+                                // the new tokens the prefill rate is computed from.
+                                let uncached = r.prompt_tokens.saturating_sub(r.cached_tokens);
+                                let inp = if uncached < r.prompt_tokens {
+                                    format!("{} (+{} new)", r.prompt_tokens, uncached)
+                                } else {
+                                    format!("{}", r.prompt_tokens)
+                                };
+                                let out_s = format!("{}", r.completion_tokens);
+                                let dec = if r.decode_ms > 1.0 {
+                                    format!("{:.1}", r.completion_tokens as f64 / (r.decode_ms / 1000.0))
+                                } else {
+                                    "—".to_string()
+                                };
+                                let pre = if r.prefill_ms >= 5.0 && uncached >= 16 {
+                                    let rate = uncached as f64 / (r.prefill_ms / 1000.0);
+                                    if rate <= 20_000.0 {
+                                        format!("{:.0}", rate)
+                                    } else {
+                                        "—".to_string()
                                     }
-                                    ui.end_row();
-                                    for r in &st.recent_reqs {
-                                        let when = chrono::DateTime::<chrono::Local>::from(
-                                            std::time::UNIX_EPOCH + Duration::from_secs(r.at),
-                                        )
-                                        .format("%H:%M:%S")
-                                        .to_string();
-                                        ui.label(when);
-                                        // IN: the whole prompt; when part of it was a cache hit, name
-                                        // the new tokens the prefill rate is computed from.
-                                        let uncached = r.prompt_tokens.saturating_sub(r.cached_tokens);
-                                        let inp = if uncached < r.prompt_tokens {
-                                            format!("{} (+{} new)", r.prompt_tokens, uncached)
-                                        } else {
-                                            format!("{}", r.prompt_tokens)
-                                        };
-                                        ui.label(inp);
-                                        ui.label(format!("{}", r.completion_tokens));
-                                        let dec = if r.decode_ms > 1.0 {
-                                            format!("{:.1}", r.completion_tokens as f64 / (r.decode_ms / 1000.0))
-                                        } else {
-                                            "—".to_string()
-                                        };
-                                        ui.label(dec);
-                                        let pre = if r.prefill_ms >= 5.0 && uncached >= 16 {
-                                            let rate = uncached as f64 / (r.prefill_ms / 1000.0);
-                                            if rate <= 20_000.0 {
-                                                format!("{:.0}", rate)
-                                            } else {
-                                                "—".to_string()
-                                            }
-                                        } else {
-                                            "—".to_string()
-                                        };
-                                        ui.label(pre);
-                                        // Draft-hit % for this request (poller-derived; "—" when the
-                                        // row predates the GUI connecting or nothing was proposed).
-                                        let hit = match r.hit_pct {
-                                            Some(h) => format!("{:.0}%", h),
-                                            None => "—".to_string(),
-                                        };
-                                        ui.label(hit);
-                                        ui.end_row();
+                                } else {
+                                    "—".to_string()
+                                };
+                                // Draft-hit % for this request (poller-derived; "—" when the
+                                // row predates the GUI connecting or nothing was proposed).
+                                let hit = match r.hit_pct {
+                                    Some(h) => format!("{:.0}%", h),
+                                    None => "—".to_string(),
+                                };
+                                ui.horizontal(|ui| {
+                                    let cells = [
+                                        (when.as_str(), 58.0),
+                                        (inp.as_str(), 150.0),
+                                        (out_s.as_str(), 46.0),
+                                        (dec.as_str(), 88.0),
+                                        (pre.as_str(), 95.0),
+                                        (hit.as_str(), 46.0),
+                                    ];
+                                    for (t, w) in cells {
+                                        ui.allocate_ui(egui::vec2(w, 17.0), |ui| {
+                                            ui.label(t);
+                                        });
                                     }
                                 });
+                            }
                         });
                 }
             });
