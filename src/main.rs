@@ -267,6 +267,19 @@ fn settings_path() -> PathBuf {
     exe_dir().join("strata-gui.json")
 }
 
+/// Anti-recursion guard: skip candidates that are this app's own binary family
+/// ("strata-gui*.exe"). Spawning one as an "engine" opens another full GUI
+/// window that repeats the same startup probe/update-check — with engine_path
+/// pointing at it, that is infinite self-spawning (the 2026-12-14 incident: a
+/// corrupted strata-gui.json had engine_path = strata-gui.exe). Such a
+/// candidate falls through to the real engine next door instead.
+fn is_gui_binary(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.starts_with("strata-gui"))
+        .unwrap_or(false)
+}
+
 fn resolve_engine(s: &Settings) -> Option<PathBuf> {
     let candidates = [
         PathBuf::from(s.engine_path.trim()),
@@ -276,6 +289,7 @@ fn resolve_engine(s: &Settings) -> Option<PathBuf> {
     ];
     candidates
         .into_iter()
+        .filter(|p| !is_gui_binary(p))
         .find(|p| !p.as_os_str().is_empty() && p.is_file())
 }
 
