@@ -511,16 +511,19 @@ fn engine_ver_at_least(v: &str, major: u32, minor: u32, patch: u32) -> bool {
 }
 
 fn kv_options(engine_version: &str) -> Vec<&'static str> {
-    let mut v = vec!["f16", "q8", "q4"];
-    if engine_ver_at_least(engine_version, 1, 8, 1) {
-        v.push("turbo3");
-    }
-    v.push("q2");
-    // Wider turbo family landed with engine 1.8.2; older engines reject these values.
+    // Ordered best → worst expected quality (≈ memory footprint descending; a
+    // TurboQuant variant sits above the naive q* of equal size — that is the
+    // point of TurboQuant). Gating unchanged: turbo3 needs engine 1.8.1+, the
+    // wider family 1.8.2+; unknown/failed probe = base list only.
     if engine_ver_at_least(engine_version, 1, 8, 2) {
-        v.extend(["turbo4", "turbo4-3", "turbo4-2", "turbo2", "turbo3-2"]);
+        return vec![
+            "f16", "q8", "turbo4", "q4", "turbo4-3", "turbo4-2", "turbo3", "q2", "turbo3-2", "turbo2",
+        ];
     }
-    v
+    if engine_ver_at_least(engine_version, 1, 8, 1) {
+        return vec!["f16", "q8", "q4", "turbo3", "q2"];
+    }
+    vec!["f16", "q8", "q4", "q2"]
 }
 
 /// Sentinel for "no override" in the K/V half dropdowns. Stored literally so a
@@ -537,8 +540,9 @@ fn default_kv_same() -> String {
 /// composite K-V names (turbo4-3 & co.) belong to --kv alone. Supported since
 /// engine 1.4.0 ("--k/--v to give K and V their own types", release notes).
 fn kv_half_options() -> Vec<&'static str> {
+    // Best → worst expected quality, same rule as kv_options; single types only.
     let mut v = vec![KV_SAME];
-    v.extend(["f16", "q8", "q4", "q2", "turbo4", "turbo3", "turbo2"]);
+    v.extend(["f16", "q8", "turbo4", "q4", "turbo3", "q2", "turbo2"]);
     v
 }
 
