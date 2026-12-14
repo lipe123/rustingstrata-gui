@@ -2113,19 +2113,24 @@ impl StrataApp {
                 .arg("--models-dir")
                 .arg(&s.models_dir)
                 .arg("--ctx")
-                .arg(s.ctx.to_string())
-                .arg("--kv")
-                .arg(&s.kv)
-                .arg("--backend")
+                .arg(s.ctx.to_string());
+            // K/V half overrides (engine >= 1.4.0): passed only when set to a real
+            // type. When BOTH halves are overridden the unified --kv is dead weight —
+            // omitted entirely so the command line shows exactly what is in use.
+            let split_ok = engine_ver_at_least(&self.engine_version, 1, 4, 0);
+            let k_real = split_ok && !s.kv_k.trim().is_empty() && s.kv_k.trim() != KV_SAME;
+            let v_real = split_ok && !s.kv_v.trim().is_empty() && s.kv_v.trim() != KV_SAME;
+            if !(k_real && v_real) {
+                cmd.arg("--kv").arg(&s.kv);
+            }
+            cmd.arg("--backend")
                 .arg(&s.backend)
                 .arg("--addr")
                 .arg(&s.addr);
-            // K/V half overrides: passed only when set to a real type; the engine
-            // has --k/--v since 1.4.0 and the UI gates the rows on the probed version.
-            if !s.kv_k.trim().is_empty() && s.kv_k.trim() != KV_SAME {
+            if k_real {
                 cmd.arg("--k").arg(s.kv_k.trim());
             }
-            if !s.kv_v.trim().is_empty() && s.kv_v.trim() != KV_SAME {
+            if v_real {
                 cmd.arg("--v").arg(s.kv_v.trim());
             }
             if s.gpu {
@@ -2873,7 +2878,9 @@ impl eframe::App for StrataApp {
 
         // central panel per tab
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Server => self.server_tab(ui),
+            Tab::Server => {
+                egui::ScrollArea::vertical().show(ui, |ui| self.server_tab(ui));
+            }
             Tab::Calibrate => self.calibrate_tab(ui),
             Tab::Bench => self.bench_tab(ui),
             Tab::Downloads => self.downloads_tab(ui),
@@ -2935,24 +2942,152 @@ impl StrataApp {
             ui.label("Model:");
             self.model_picker(ui, "srv_model");
         });
+        // alias + vision sidecar live with the model picker so every framed section
+        // below tiles two-per-row (v0.3.29).
+        ui.horizontal(|ui| {
+            help_label(ui, "alias", "Model name reported in /v1/models and in replies (--alias), whatever file is loaded — clients keep working when you swap models. Empty = use the file name.");
+            ui.text_edit_singleline(&mut self.settings.alias);
+            ui.add_space(16.0);
+            help_label(ui, "Vision (mmproj)", "--mmproj: the projector for image support. '(auto)' = engine default — an mmproj*.gguf sitting next to the model file. Pick one explicitly if it lives in another folder.");
+            let mm_list = self.side_mm.clone();
+            let mut mopts: Vec<String> = vec!["(auto)".into(), "(none)".into()];
+            for r in &mm_list {
+                if !mopts.contains(r) {
+                    mopts.push(r.clone());
+                }
+            }
+            let mrefs: Vec<&str> = mopts.iter().map(|o| o.as_str()).collect();
+            Self::combo_choice(ui, "srv_mmproj", &mut self.settings.mmproj_file, &mrefs);
+        });
         ui.add_space(6.0);
 
-        // sampling preset — choosing one fills the temp/top-k/top-p/penalty fields
-        let mut chosen_preset: Option<&'static str> = None;
-        ui.horizontal(|ui| {
-            ui.label("Sampling preset:")
-                .on_hover_text("Fills in temp / top-k / top-p / presence / repeat / force-sampling below. Penalties need temp > 0.");
-            let cur = self.settings.sampling_preset.clone();
-            egui::ComboBox::from_id_salt("srv_preset")
-                .selected_text(if cur.is_empty() { "custom" } else { cur.as_str() })
-                .show_ui(ui, |ui| {
-                    for p in SAMPLING_PRESETS {
-                        if ui.selectable_label(cur == p, p).clicked() {
-                            chosen_preset = Some(p);
-                        }
+        // ---- v0.3.29 tiling: every section is a framed box, two per row --------
+        let model_max = self.selected_ctx_limit();
+        let kv_opts = kv_options(&self.engine_version);
+        // K/V split overrides (engine >= 1.4.0): each half may deviate from the
+        // unified kv setting; "(same as KV)" passes no --k/--v flag.
+        let kv_split_ok = engine_ver_at_least(&self.engine_version, 1, 4, 0);
+        let jinja_ok = engine_ver_at_least(&self.engine_version, 1, 8, 4);
+        let kv_half_opts = kv_half_options();
+        // Sidecar lists are cached state, refreshed only by ⟳ Refresh / folder change.
+        let side_mtp = self.side_mtp.clone();
+
+        // Row 1 — KV cache: unified setting | per-half overrides -----------------
+        let kv_help = "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/q2 and the turbo modes save more memory but trade quality at depth. turbo3 needs engine 1.8.1+; the wider turbo set (turbo2, turbo3-2, turbo4, turbo4-2, turbo4-3) needs 1.8.2+. All CUDA/Vulkan. Composite names pair a K and a V half — the group on the right overrides each half on its own.";
+        let k_real = kv_split_ok && !self.settings.kv_k.trim().is_empty() && self.settings.kv_k.trim() != KV_SAME;
+        let v_real = kv_split_ok && !self.settings.kv_v.trim().is_empty() && self.settings.kv_v.trim() != KV_SAME;
+        {
+            let s = &mut self.settings;
+            ui.columns(2, |cols| {
+                // LEFT — unified setting for both halves
+                cols[0].group(|ui| {
+                    ui.strong("KV cache (both halves)").on_hover_text(kv_help);
+                    if k_real && v_real {
+                        ui.label(egui::RichText::new("not in use — K and V are overridden on the right").color(egui::Color32::GRAY));
+                    } else {
+                        ui.label(egui::RichText::new(format!("In use: {}", s.kv.trim())).strong());
+                    }
+                    ui.add_enabled_ui(!(k_real && v_real), |ui| {
+                        Self::combo_choice(ui, "srv_kv", &mut s.kv, &kv_opts);
+                    });
+                });
+                // RIGHT — per-half overrides
+                cols[1].group(|ui| {
+                    ui.strong("K / V override (per half)").on_hover_text("Type for just the K (key) and/or V (value) half of the KV cache (--k/--v, engine 1.4.0+): e.g. q8 keys with turbo4 values. \"(same as KV)\" = follow the left group; composite names like turbo4-3 stay in the unified dropdown.");
+                    if kv_split_ok {
+                        let k_eff = if k_real { s.kv_k.trim().to_string() } else { s.kv.trim().to_string() };
+                        let v_eff = if v_real { s.kv_v.trim().to_string() } else { s.kv.trim().to_string() };
+                        ui.label(egui::RichText::new(format!("Effective: K = {} · V = {}", k_eff, v_eff)).strong());
+                        ui.horizontal(|ui| {
+                            ui.label("K:");
+                            Self::combo_choice(ui, "srv_kv_k", &mut s.kv_k, &kv_half_opts);
+                            ui.label("V:");
+                            Self::combo_choice(ui, "srv_kv_v", &mut s.kv_v, &kv_half_opts);
+                        });
+                    } else {
+                        ui.label(egui::RichText::new("requires engine ≥ 1.4.0").color(egui::Color32::GRAY));
                     }
                 });
-        });
+            });
+        }
+        ui.add_space(6.0);
+
+        // Row 2 — Sampling | Speculative decoding ---------------------------------
+        let mut chosen_preset: Option<&'static str> = None;
+        {
+            let s = &mut self.settings;
+            ui.columns(2, |cols| {
+                cols[0].group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("Sampling — model performance").on_hover_text(
+                            "How the model picks its next token. The preset fills every field below in one click.");
+                        ui.add_space(16.0);
+                        ui.label("Preset:");
+                        let cur = s.sampling_preset.clone();
+                        egui::ComboBox::from_id_salt("srv_preset")
+                            .selected_text(if cur.is_empty() { "custom" } else { cur.as_str() })
+                            .show_ui(ui, |ui| {
+                                for p in SAMPLING_PRESETS {
+                                    if ui.selectable_label(cur == p, p).clicked() {
+                                        chosen_preset = Some(p);
+                                    }
+                                }
+                            });
+                    });
+                    egui::Grid::new("srv_sampling")
+                        .num_columns(4)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            help_label(ui, "temp", "Sampling temperature. Lower = focused and repeatable (coding), higher = varied and creative.");
+                            ui.add(egui::DragValue::new(&mut s.temp).range(0.0..=2.0).speed(0.05));
+                            help_label(ui, "top-k", "Only sample from the k most likely tokens each step; 0 = disabled.");
+                            ui.add(egui::DragValue::new(&mut s.top_k).range(0..=200));
+                            ui.end_row();
+
+                            help_label(ui, "top-p", "Nucleus sampling: keep only enough top tokens to reach cumulative probability p; 1.0 = no cutoff.");
+                            ui.add(egui::DragValue::new(&mut s.top_p).range(0.0..=1.0).speed(0.01));
+                            help_label(ui, "presence", "Penalizes tokens already used in the reply — Qwen recommends 1.5 against loops. Needs temp > 0.");
+                            ui.add(egui::DragValue::new(&mut s.presence_penalty).range(0.0..=3.0).speed(0.05));
+                            ui.end_row();
+
+                            help_label(ui, "repeat", "llama.cpp repeat_penalty: 1 = off, ~1.05-1.1 is typical. Needs temp > 0.");
+                            ui.add(egui::DragValue::new(&mut s.repeat_penalty).range(0.5..=2.0).speed(0.01));
+                            help_label(ui, "force sampling", "Pass --force-sampling: these settings win even when a client sends its own temperature or penalties.");
+                            ui.checkbox(&mut s.force_sampling, "");
+                            ui.end_row();
+                        });
+                });
+                cols[1].group(|ui| {
+                    ui.strong("Speculative decoding").on_hover_text(
+                        "Two lossless decode speed-ups: MTP drafts from the model's draft head (--mtp), and context-lookup ngram drafts from your own conversation text (--spec-type). Output stays identical — only faster.");
+                    ui.horizontal(|ui| {
+                        help_label(ui, "MTP spec decode", "--mtp: speculative decoding with the model's MTP draft head — faster decode, identical output. Built-in head, or pick a sidecar GGUF below.");
+                        ui.checkbox(&mut s.mtp, "");
+                        ui.add_space(20.0);
+                        help_label(ui, "drafts/step (0 = auto)", "Tokens --mtp drafts per step; 0 lets the engine use its calibrated default.");
+                        ui.add(egui::DragValue::new(&mut s.mtp_drafts).range(0..=16));
+                    });
+                    ui.horizontal(|ui| {
+                        help_label(ui, "MTP head file", "--mtp-model: standalone MTP/DFlash draft-head GGUF (e.g. downloaded via the Downloads tab). Picking one implies --mtp; '(off)' passes nothing.");
+                        let mut hopts: Vec<String> = vec!["(off)".into()];
+                        for r in &side_mtp {
+                            if !hopts.contains(r) {
+                                hopts.push(r.clone());
+                            }
+                        }
+                        let hrefs: Vec<&str> = hopts.iter().map(|o| o.as_str()).collect();
+                        Self::combo_choice(ui, "srv_mtp_head", &mut s.mtp_head_file, &hrefs);
+                    });
+                    ui.horizontal(|ui| {
+                        help_label(ui, "spec decode", "--spec-type: context-lookup speculative decoding — drafts from your own conversation text, no draft model, no extra VRAM, lossless output. 'ngram-mod' won your spec calibration (~2.5x decode on the test corpus). none = off.");
+                        Self::combo_choice(ui, "srv_spec", &mut s.spec_type, &["none", "suffix", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"]);
+                        ui.add_space(20.0);
+                        help_label(ui, "spec drafts/step (0 = 16)", "--spec-draft-n-max: max tokens drafted & verified per step. Real-traffic acceptance was ~28% at 16 — lower values waste fewer verification steps when drafts miss; raise toward 16 on repetitive content where hits are frequent.");
+                        ui.add(egui::DragValue::new(&mut s.spec_draft_n_max).range(0..=16));
+                    });
+                });
+            });
+        }
         if let Some(p) = chosen_preset {
             if p != self.settings.sampling_preset {
                 apply_sampling_preset(&mut self.settings, p);
@@ -2962,168 +3097,92 @@ impl StrataApp {
         }
         ui.add_space(6.0);
 
-        // options
-        let model_max = self.selected_ctx_limit();
-        let kv_opts = kv_options(&self.engine_version);
-        // K/V split overrides (engine >= 1.4.0): each half may deviate from the
-        // unified kv setting; "(same as KV)" passes no --k/--v flag.
-        let kv_split_ok = engine_ver_at_least(&self.engine_version, 1, 4, 0);
-        let kv_half_opts = kv_half_options();
-        // Sidecar lists are cached state, refreshed only by ⟳ Refresh / folder change.
-        let side_mm = self.side_mm.clone();
-        let side_mtp = self.side_mtp.clone();
-        let s = &mut self.settings;
-        egui::Grid::new("srv_opts")
-            .num_columns(6)
-            .spacing([14.0, 6.0])
-            .show(ui, |ui| {
-                help_label(ui, "ctx", "Maximum context window in tokens (--ctx). Bigger windows hold more conversation, but the KV cache grows with them — at 262144 with q4 kv that's already a serious memory commitment.");
-                Self::ctx_combo(ui, "srv_ctx", &mut s.ctx, model_max);
-                help_label(ui, "kv", "KV-cache quantization (--kv): q8 ≈ half the memory of f16 with negligible quality loss; q4/q2 and the turbo modes save more memory but trade quality at depth. turbo3 needs engine 1.8.1+; the wider turbo set (turbo2, turbo3-2, turbo4, turbo4-2, turbo4-3) needs 1.8.2+. All CUDA/Vulkan. Composite names pair a K and a V half — the K cache / V cache rows below override each half on its own.");
-                Self::combo_choice(ui, "srv_kv", &mut s.kv, &kv_opts);
-                help_label(ui, "backend", "Compute backend (--backend). vulkan is what works on your RX 9070 XT; cuda/hip need those SDKs; auto picks the best available.");
-                Self::combo_choice(ui, "srv_backend", &mut s.backend, &["auto", "cuda", "vulkan", "hip"]);
-                ui.end_row();
-
-                if kv_split_ok {
-                    help_label(ui, "K cache", "Type for just the K (key) half of the KV cache (--k): overrides the K side of the kv setting above — e.g. q8 keys with turbo4 values. \"(same as KV)\" = no override. Engine 1.4.0+; composite names like turbo4-3 stay in the unified kv dropdown.");
-                    Self::combo_choice(ui, "srv_kv_k", &mut s.kv_k, &kv_half_opts);
-                    help_label(ui, "V cache", "Type for just the V (value) half (--v): overrides the V side of the kv setting above. \"(same as KV)\" = no override.");
-                    Self::combo_choice(ui, "srv_kv_v", &mut s.kv_v, &kv_half_opts);
-                    ui.end_row();
-                }
-
-                help_label(ui, "GPU", "Offload the model to the GPU (--gpu). Without it everything runs on CPU — dramatically slower.");
-                ui.checkbox(&mut s.gpu, "");
-                help_label(ui, "parallel", "Simultaneous request slots (--parallel). Each slot gets its own slice of ctx tokens plus extra KV memory; 1 is right for single-user.");
-                ui.add(egui::DragValue::new(&mut s.parallel).range(1..=64));
-                help_label(ui, "addr", "Address:port the OpenAI-compatible server listens on (--addr).");
-                ui.text_edit_singleline(&mut s.addr);
-                ui.end_row();
-
-                help_label(ui, "alias", "Model name reported in /v1/models and in replies (--alias), whatever file is loaded — clients keep working when you swap models. Empty = use the file name.");
-                ui.text_edit_singleline(&mut s.alias);
-                help_label(ui, "auto-unload (s)", "Free the model from VRAM/RAM after this many seconds without a chat request; the next request reloads it automatically. 0 = never unload.");
-                ui.add(egui::DragValue::new(&mut s.auto_unload).range(0..=86_400));
-                help_label(ui, "pretty log", "Render the engine's inline progress panel and live metrics instead of plain timestamped speed logs (--pretty).");
-                ui.checkbox(&mut s.pretty, "");
-                ui.end_row();
-
-                help_label(ui, "temp", "Sampling temperature. Lower = focused and repeatable (coding), higher = varied and creative.");
-                ui.add(egui::DragValue::new(&mut s.temp).range(0.0..=2.0).speed(0.05));
-                help_label(ui, "top-k", "Only sample from the k most likely tokens each step; 0 = disabled.");
-                ui.add(egui::DragValue::new(&mut s.top_k).range(0..=200));
-                help_label(ui, "top-p", "Nucleus sampling: keep only enough top tokens to reach cumulative probability p; 1.0 = no cutoff.");
-                ui.add(egui::DragValue::new(&mut s.top_p).range(0.0..=1.0).speed(0.01));
-                ui.end_row();
-
-                help_label(ui, "presence", "Penalizes tokens already used in the reply — Qwen recommends 1.5 against loops. Needs temp > 0.");
-                ui.add(egui::DragValue::new(&mut s.presence_penalty).range(0.0..=3.0).speed(0.05));
-                help_label(ui, "repeat", "llama.cpp repeat_penalty: 1 = off, ~1.05-1.1 is typical. Needs temp > 0.");
-                ui.add(egui::DragValue::new(&mut s.repeat_penalty).range(0.5..=2.0).speed(0.01));
-                help_label(ui, "force sampling", "Pass --force-sampling: these settings win even when a client sends its own temperature or penalties.");
-                ui.checkbox(&mut s.force_sampling, "");
-                ui.end_row();
-
-                help_label(ui, "api key", "Passed to the engine as STRATA_API_KEY — if set, API clients must present it. Leave empty for local no-auth use.");
-                ui.text_edit_singleline(&mut s.api_key);
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-
-                help_label(ui, "kv → RAM", "Keep the KV cache of every attention layer in host RAM instead of VRAM (STRATA_KV_HOST=all); the freed VRAM goes to expert slots. The engine's docs tie this to its CUDA path — on Vulkan it may be ignored; toggle it and compare speeds to test.");
-                ui.checkbox(&mut s.kv_host, "");
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-
-                help_label(ui, "MTP spec decode", "--mtp: speculative decoding with the model's MTP draft head — faster decode, identical output. Built-in head, or pick a sidecar GGUF below.");
-                ui.checkbox(&mut s.mtp, "");
-                help_label(ui, "drafts/step (0 = auto)", "Tokens --mtp drafts per step; 0 lets the engine use its calibrated default.");
-                ui.add(egui::DragValue::new(&mut s.mtp_drafts).range(0..=16));
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-
-                help_label(ui, "Vision (mmproj)", "--mmproj: the projector for image support. '(auto)' = engine default — an mmproj*.gguf sitting next to the model file. Pick one explicitly if it lives in another folder.");
-                let mut mopts: Vec<String> = vec!["(auto)".into(), "(none)".into()];
-                for r in &side_mm {
-                    if !mopts.contains(r) {
-                        mopts.push(r.clone());
-                    }
-                }
-                let mrefs: Vec<&str> = mopts.iter().map(|o| o.as_str()).collect();
-                Self::combo_choice(ui, "srv_mmproj", &mut s.mmproj_file, &mrefs);
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-
-                help_label(ui, "MTP head file", "--mtp-model: standalone MTP/DFlash draft-head GGUF (e.g. downloaded via the Downloads tab). Picking one implies --mtp; '(off)' passes nothing.");
-                let mut hopts: Vec<String> = vec!["(off)".into()];
-                for r in &side_mtp {
-                    if !hopts.contains(r) {
-                        hopts.push(r.clone());
-                    }
-                }
-                let hrefs: Vec<&str> = hopts.iter().map(|o| o.as_str()).collect();
-                Self::combo_choice(ui, "srv_mtp_head", &mut s.mtp_head_file, &hrefs);
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-
-                help_label(ui, "spec decode", "--spec-type: context-lookup speculative decoding — drafts from your own conversation text, no draft model, no extra VRAM, lossless output. 'ngram-mod' won your spec calibration (~2.5x decode on the test corpus). none = off.");
-                Self::combo_choice(ui, "srv_spec", &mut s.spec_type, &["none", "suffix", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache"]);
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-
-                help_label(ui, "spec drafts/step (0 = 16)", "--spec-draft-n-max: max tokens drafted & verified per step. Real-traffic acceptance was ~28% at 16 — lower values waste fewer verification steps when drafts miss; raise toward 16 on repetitive content where hits are frequent.");
-                ui.add(egui::DragValue::new(&mut s.spec_draft_n_max).range(0..=16));
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-
-                let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
-                help_label(ui, "cpu threads", &format!(
-                    "--threads: CPU threads for expert work (this PC has {ncpu} logical cores). 0 = engine default (all cores). Lower it to leave cores free for the rest of the PC — e.g. {} leaves 2.",
-                    ncpu.saturating_sub(2)
-                ));
-                ui.add(egui::DragValue::new(&mut s.threads).range(0..=256));
-                ui.label("");
-                ui.label("");
-                ui.label("");
-                ui.end_row();
-            help_label(ui, "prefill chunk", "Prefill chunk size in tokens (engine --chunk). Larger chunks improve GPU utilization during prompt processing; 'dynamic' uses the prompt's own buffer in the expert arena. Empty/auto = engine default (calibrated, else 4096).");
-            Self::combo_choice(ui, "srv_chunk", &mut s.chunk, &["auto", "dynamic", "2048", "4096", "8192", "16384"]);
-            ui.label("");
-            ui.label("");
-            ui.end_row();
-
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            help_label(ui, "warm start", "Persistent disk cache (--prompt-cache) so long conversations skip the multi-minute cold re-prefill after restarts, model switches or idle unload. Stored under Cache home; delete that folder to clear it.");
-            ui.checkbox(&mut s.prompt_cache, "");
-        });
-        if s.prompt_cache && !s.cache_home.trim().is_empty() {
-            ui.label(egui::RichText::new(format!("  cache -> {}/prompt_cache", s.cache_home.trim())).small().weak());
-        }
-            });
-        // Jinja prompt building (engine >= 1.8.4) — outside the options grid so the
-        // toggle can save on change (grid rows only borrow settings, they never persist).
+        // Row 3 — Runtime & resources (+ HIP RTC dll) | Server / API --------------
+        let ncpu = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
         let mut jinja_changed = false;
-        if engine_ver_at_least(&self.engine_version, 1, 8, 4) {
-            ui.horizontal(|ui| {
-                help_label(ui, "jinja template", "--jinja: build prompts with the model's own Jinja chat template exactly as written in the GGUF, through the Jinja engine instead of the built-in renderer. Tool calls and thinking still follow the model family's format. Off = built-in renderer.");
-                if ui.checkbox(&mut self.settings.jinja, "").changed() {
-                    jinja_changed = true;
-                }
+        let mut hip_pick = false;
+        {
+            let s = &mut self.settings;
+            ui.columns(2, |cols| {
+                cols[0].group(|ui| {
+                    ui.strong("Runtime & resources").on_hover_text(
+                        "How the engine uses this PC: backend, GPU offload, threads, memory placement and the ROCm runtime dll.");
+                    egui::Grid::new("srv_runtime")
+                        .num_columns(4)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            help_label(ui, "ctx", "Maximum context window in tokens (--ctx). Bigger windows hold more conversation, but the KV cache grows with them — at 262144 with q4 kv that's already a serious memory commitment.");
+                            Self::ctx_combo(ui, "srv_ctx", &mut s.ctx, model_max);
+                            help_label(ui, "backend", "Compute backend (--backend). vulkan is what works on your RX 9070 XT; cuda/hip need those SDKs; auto picks the best available.");
+                            Self::combo_choice(ui, "srv_backend", &mut s.backend, &["auto", "cuda", "vulkan", "hip"]);
+                            ui.end_row();
+
+                            help_label(ui, "GPU", "Offload the model to the GPU (--gpu). Without it everything runs on CPU — dramatically slower.");
+                            ui.checkbox(&mut s.gpu, "");
+                            help_label(ui, "cpu threads", &format!(
+                                "--threads: CPU threads for expert work (this PC has {ncpu} logical cores). 0 = engine default (all cores). Lower it to leave cores free for the rest of the PC — e.g. {} leaves 2.",
+                                ncpu.saturating_sub(2)
+                            ));
+                            ui.add(egui::DragValue::new(&mut s.threads).range(0..=256));
+                            ui.end_row();
+
+                            help_label(ui, "kv → RAM", "Keep the KV cache of every attention layer in host RAM instead of VRAM (STRATA_KV_HOST=all); the freed VRAM goes to expert slots. The engine's docs tie this to its CUDA path — on Vulkan it may be ignored; toggle it and compare speeds to test.");
+                            ui.checkbox(&mut s.kv_host, "");
+                            help_label(ui, "prefill chunk", "Prefill chunk size in tokens (engine --chunk). Larger chunks improve GPU utilization during prompt processing; 'dynamic' uses the prompt's own buffer in the expert arena. Empty/auto = engine default (calibrated, else 4096).");
+                            Self::combo_choice(ui, "srv_chunk", &mut s.chunk, &["auto", "dynamic", "2048", "4096", "8192", "16384"]);
+                            ui.end_row();
+                        });
+                    // HIP RTC dll — moved into this box (v0.3.29); the folder pick
+                    // itself runs after the borrow scope via the hip_pick flag.
+                    ui.horizontal(|ui| {
+                        help_label(ui, "HIP RTC dll", "Full path to a hiprtc*.dll when your ROCm/TheRock dist is newer than the engine's built-in probe list (TheRock 10.x ships hiprtc0717.dll, the engine probes ≤0702). Passed as STRATA_HIPRTC to every engine launch. Empty = engine default probing.");
+                        ui.add(egui::TextEdit::singleline(&mut s.hiprtc_path).desired_width(240.0));
+                        if ui.button("Browse…").clicked() {
+                            hip_pick = true;
+                        }
+                    });
+                });
+                cols[1].group(|ui| {
+                    ui.strong("Server / API").on_hover_text(
+                        "The OpenAI-compatible endpoint: address, slots, lifecycle and auth.");
+                    ui.horizontal(|ui| {
+                        help_label(ui, "addr", "Address:port the OpenAI-compatible server listens on (--addr).");
+                        ui.add(egui::TextEdit::singleline(&mut s.addr).desired_width(200.0));
+                    });
+                    egui::Grid::new("srv_server")
+                        .num_columns(4)
+                        .spacing([14.0, 6.0])
+                        .show(ui, |ui| {
+                            help_label(ui, "parallel", "Simultaneous request slots (--parallel). Each slot gets its own slice of ctx tokens plus extra KV memory; 1 is right for single-user.");
+                            ui.add(egui::DragValue::new(&mut s.parallel).range(1..=64));
+                            help_label(ui, "auto-unload (s)", "Free the model from VRAM/RAM after this many seconds without a chat request; the next request reloads it automatically. 0 = never unload.");
+                            ui.add(egui::DragValue::new(&mut s.auto_unload).range(0..=86_400));
+                            ui.end_row();
+
+                            help_label(ui, "pretty log", "Render the engine's inline progress panel and live metrics instead of plain timestamped speed logs (--pretty).");
+                            ui.checkbox(&mut s.pretty, "");
+                            help_label(ui, "warm start", "Persistent disk cache (--prompt-cache) so long conversations skip the multi-minute cold re-prefill after restarts, model switches or idle unload. Stored under Cache home; delete that folder to clear it.");
+                            ui.checkbox(&mut s.prompt_cache, "");
+                            ui.end_row();
+
+                            help_label(ui, "api key", "Passed to the engine as STRATA_API_KEY — if set, API clients must present it. Leave empty for local no-auth use.");
+                            ui.add(egui::TextEdit::singleline(&mut s.api_key).desired_width(140.0));
+                            help_label(ui, "alias", "Model name reported in /v1/models and in replies (--alias), whatever file is loaded — clients keep working when you swap models. Empty = use the file name.");
+                            ui.add(egui::TextEdit::singleline(&mut s.alias).desired_width(140.0));
+                            ui.end_row();
+                        });
+                    if s.prompt_cache && !s.cache_home.trim().is_empty() {
+                        ui.label(egui::RichText::new(format!("  cache -> {}/prompt_cache", s.cache_home.trim())).small().weak());
+                    }
+                    if jinja_ok {
+                        ui.horizontal(|ui| {
+                            help_label(ui, "jinja template", "--jinja: build prompts with the model's own Jinja chat template exactly as written in the GGUF, through the Jinja engine instead of the built-in renderer. Tool calls and thinking still follow the model family's format. Off = built-in renderer.");
+                            if ui.checkbox(&mut s.jinja, "").changed() {
+                                jinja_changed = true;
+                            }
+                        });
+                    }
+                });
             });
         }
         if jinja_changed {
@@ -3133,49 +3192,42 @@ impl StrataApp {
                 if self.settings.jinja { "on" } else { "off" }
             );
         }
-        ui.add_space(6.0);
-
-        // HIP RTC dll override — own full-width row: paths are long and need a browse button
-        ui.horizontal(|ui| {
-            help_label(ui, "HIP RTC dll", "Full path to a hiprtc*.dll when your ROCm/TheRock dist is newer than the engine's built-in probe list (TheRock 10.x ships hiprtc0717.dll, the engine probes ≤0702). Passed as STRATA_HIPRTC to every engine launch. Empty = engine default probing.");
-            ui.add(egui::TextEdit::singleline(&mut self.settings.hiprtc_path).desired_width(430.0));
-            if ui.button("Browse…").clicked() {
-                if let Some(d) = rfd::FileDialog::new()
-                    .set_title("Choose the ROCm/TheRock bin folder (contains hiprtc*.dll)")
-                    .pick_folder()
-                {
-                    // auto-detect: highest-versioned hiprtc*.dll in the folder, builtins excluded
-                    let mut best: Option<(u64, std::path::PathBuf)> = None;
-                    if let Ok(rd) = std::fs::read_dir(&d) {
-                        for e in rd.flatten() {
-                            let p = e.path();
-                            let name = p
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_lowercase())
-                                .unwrap_or_default();
-                            if !name.starts_with("hiprtc")
-                                || !name.ends_with(".dll")
-                                || name.contains("builtins")
-                            {
-                                continue;
-                            }
-                            let v: u64 = name[6..name.len() - 4].parse().unwrap_or(0);
-                            if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) {
-                                best = Some((v, p));
-                            }
+        if hip_pick {
+            if let Some(d) = rfd::FileDialog::new()
+                .set_title("Choose the ROCm/TheRock bin folder (contains hiprtc*.dll)")
+                .pick_folder()
+            {
+                // auto-detect: highest-versioned hiprtc*.dll in the folder, builtins excluded
+                let mut best: Option<(u64, std::path::PathBuf)> = None;
+                if let Ok(rd) = std::fs::read_dir(&d) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        if !name.starts_with("hiprtc")
+                            || !name.ends_with(".dll")
+                            || name.contains("builtins")
+                        {
+                            continue;
                         }
-                    }
-                    match best {
-                        Some((_, p)) => {
-                            self.settings.hiprtc_path = p.to_string_lossy().to_string();
-                            self.save_settings();
-                            self.status = format!("HIP RTC dll → {}", self.settings.hiprtc_path);
+                        let v: u64 = name[6..name.len() - 4].parse().unwrap_or(0);
+                        if best.as_ref().map(|(bv, _)| v > *bv).unwrap_or(true) {
+                            best = Some((v, p));
                         }
-                        None => self.status = format!("no hiprtc*.dll found in {}", d.display()),
                     }
                 }
+                match best {
+                    Some((_, p)) => {
+                        self.settings.hiprtc_path = p.to_string_lossy().to_string();
+                        self.save_settings();
+                        self.status = format!("HIP RTC dll → {}", self.settings.hiprtc_path);
+                    }
+                    None => self.status = format!("no hiprtc*.dll found in {}", d.display()),
+                }
             }
-        });
+        }
         ui.add_space(6.0);
 
         // action buttons
