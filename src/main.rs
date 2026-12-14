@@ -912,6 +912,44 @@ fn stats_poll_loop(addr: Arc<Mutex<String>>, tx: Sender<Option<StatsSnap>>) {
     }
 }
 
+/// Rotate the previous server log to a timestamped archive before this start
+/// truncates it, so crash evidence survives restarts (v0.3.24). Keeps the 5
+/// newest `strata-server-*.log` archives; best-effort — a failed rename just
+/// means this run truncates as before and never blocks the server.
+fn rotate_server_log(path: &Path) {
+    const KEEP: usize = 5;
+    let Ok(md) = std::fs::metadata(path) else { return };
+    if md.len() == 0 {
+        return; // nothing worth keeping
+    }
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut dest = path.with_file_name(format!("strata-server-{stamp}.log"));
+    for n in 1.. {
+        if !dest.exists() {
+            break;
+        }
+        dest = path.with_file_name(format!("strata-server-{stamp}-{n}.log"));
+    }
+    if std::fs::rename(path, &dest).is_err() {
+        return;
+    }
+    let mut archives: Vec<PathBuf> = std::fs::read_dir(exe_dir())
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("strata-server-") && n.ends_with(".log"))
+        })
+        .collect();
+    archives.sort(); // fixed-width timestamp names sort chronologically
+    while archives.len() > KEEP {
+        let _ = std::fs::remove_file(archives.remove(0));
+    }
+}
+
 /// `"prog.exe" "arg one" arg2` — the server log header's command line.
 fn cmd_line_str(cmd: &Command) -> String {
     let mut s = cmd.get_program().to_string_lossy().into_owned();
@@ -952,8 +990,9 @@ impl ProcRunner {
     /// this GUI process dies, a piped reader vanishes and the engine's next
     /// stdout write fails on a broken pipe — Rust panics there, which is how
     /// the server used to die seconds after a GUI crash. The server's output
-    /// goes to strata-server.log next to the exe instead (truncated at each
-    /// start), so startup errors and crashes leave a trace; like null stdio,
+    /// goes to strata-server.log next to the exe instead — the previous run
+    /// is rotated to a timestamped strata-server-*.log archive first (5 kept),
+    /// so startup errors and crashes survive restarts; like null stdio,
     /// a file handle keeps the server independent of this GUI's lifetime.
     fn spawn(mut cmd: Command, pipe_io: bool) -> std::io::Result<Self> {
         let log: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -966,6 +1005,7 @@ impl ProcRunner {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         } else {
             let log_path = exe_dir().join("strata-server.log");
+            rotate_server_log(&log_path);
             match std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
