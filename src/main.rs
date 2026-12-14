@@ -31,7 +31,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // ---------------------------------------------------------------- settings
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(PartialEq, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Settings {
     engine_path: String,
@@ -1532,6 +1532,10 @@ enum Tab {
 
 struct StrataApp {
     settings: Settings,
+    /// Snapshot of the settings as last written to disk. Divergence from
+    /// `settings` drives the "unsaved changes" warning in the status bar —
+    /// catches every control on every tab with no per-control wiring.
+    saved_settings: Settings,
     settings_path: PathBuf,
     models: Vec<ModelEntry>,
     selected: usize,
@@ -1613,8 +1617,10 @@ impl StrataApp {
             let a = stats_addr.clone();
             thread::spawn(move || stats_poll_loop(a, stats_tx));
         }
-        let app = Self {
+        let saved = settings.clone();
+        let mut app = Self {
             settings,
+            saved_settings: saved,
             settings_path: path,
             models,
             selected: last_sel,
@@ -1657,9 +1663,13 @@ impl StrataApp {
         app
     }
 
-    fn save_settings(&self) {
+    fn save_settings(&mut self) {
         if let Ok(t) = serde_json::to_string_pretty(&self.settings) {
-            let _ = std::fs::write(&self.settings_path, t);
+            if std::fs::write(&self.settings_path, t).is_ok() {
+                // The snapshot advances only on a successful write — a failed
+                // disk write keeps the "unsaved changes" warning up.
+                self.saved_settings = self.settings.clone();
+            }
         }
     }
 
@@ -2696,9 +2706,25 @@ impl eframe::App for StrataApp {
             });
         });
 
+        // Unsaved-settings warning: dropdowns and other grid controls change
+        // settings in memory only; compare against the last-saved snapshot and
+        // let the user decide when to write. Clicking saves immediately.
+        let settings_dirty = self.settings != self.saved_settings;
         // bottom status bar
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
+                if settings_dirty {
+                    let resp = ui.add(egui::Button::new(
+                        egui::RichText::new("⚠ unsaved changes — click to save")
+                            .color(egui::Color32::from_rgb(235, 170, 60)),
+                    )).on_hover_text(
+                        "Settings were changed since the last save (dropdowns and other controls don't auto-save). Click to write them to strata-gui.json now.",
+                    );
+                    if resp.clicked() {
+                        self.save_settings();
+                        self.status = "settings saved".into();
+                    }
+                }
                 ui.label(&self.status);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some(engine) = resolve_engine(&self.settings) {
