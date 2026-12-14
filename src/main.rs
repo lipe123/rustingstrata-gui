@@ -7,6 +7,7 @@
 //! %LOCALAPPDATA% by setting XDG_DATA_HOME / XDG_CACHE_HOME on each child process.
 
 use eframe::egui;
+use egui_extras::{Column, TableBuilder};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -1589,6 +1590,8 @@ struct StrataApp {
     upd: ProcRunner,
     upd_is_check: bool,
     engine_version: String,
+    /// True when the last `update --check` found a release newer than ours.
+    update_available: bool,
     stats: Option<StatsSnap>,
     /// Latest snapshot from the background /api/stats poller thread.
     stats_rx: Receiver<Option<StatsSnap>>,
@@ -1673,6 +1676,7 @@ impl StrataApp {
             server_probe: String::new(),
             upd: ProcRunner::idle(),
             upd_is_check: false,
+            update_available: false,
             engine_version,
             stats: None,
             stats_rx,
@@ -1700,6 +1704,12 @@ impl StrataApp {
         }
         // No automatic server probe at launch — a connect to a closed port hangs
         // ~400 ms on this machine; probing happens only on the ⟳ Check button.
+        // One-time update check (v0.3.25): runs `engine update --check` in the
+        // background; its completion handler sets `update_available`, which tints
+        // the Update engine button green. Silent when no engine is configured.
+        if resolve_engine(&app.settings).is_some() {
+            app.start_update(false);
+        }
         app
     }
 
@@ -2566,6 +2576,30 @@ impl eframe::App for StrataApp {
             let last = self.upd.lines(1).pop().unwrap_or_else(|| self.upd.note.clone());
             if self.upd_is_check {
                 self.status = format!("update check: {last}");
+                // v0.3.25: remember availability so the Update engine button can glow
+                // green. The behind-case message carries both versions ("RustingStrata
+                // v1.8.5 is out (this is 1.8.4)"), the up-to-date one ours — compare
+                // against any version token found in the line.
+                let vers = |s: &str| -> Vec<(u32, u32, u32)> {
+                    s.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                        .filter_map(|tok| {
+                            let mut it = tok.split('.');
+                            match (it.next(), it.next(), it.next(), it.next()) {
+                                (Some(a), Some(b), Some(c), None) => Some((
+                                    a.parse().ok()?,
+                                    b.parse().ok()?,
+                                    c.parse().ok()?,
+                                )),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                };
+                let local = vers(&self.engine_version);
+                self.update_available = match local.first() {
+                    Some(v) => vers(&last).iter().any(|x| x > v),
+                    None => last.contains("is out ("),
+                };
             } else {
                 self.status = format!("engine update: {last}");
                 if let Some(engine) = resolve_engine(&self.settings) {
@@ -3198,35 +3232,36 @@ impl StrataApp {
                         .color(egui::Color32::GRAY),
                     );
                 });
-                // PER-REQUEST TABLE (owner, 2026-12-12): one row per completed request with its
-                // tokens in/out and both rates. Same guards as the summary above — a KV-cache hit
-                // makes prefill_ms ~0 and the raw rate nonsense, so those rows show "—".
+                // PER-REQUEST TABLE (owner, 2026-12-12; Excel-style grid v0.3.25): one row per
+                // completed request with its tokens in/out and both rates. egui_extras'
+                // TableBuilder puts header and body on ONE shared column layout — no more drift
+                // when the scrollbar appears (the old fixed-width cells shifted by the scrollbar
+                // width) — plus striped rows for a proper grid look. Same plausibility guards as
+                // before: a KV-cache hit makes prefill_ms ~0 and the raw rate nonsense, so those
+                // cells show "—".
                 if !st.recent_reqs.is_empty() {
                     ui.add_space(4.0);
-                    // Pinned header + scrolling body (v0.3.23): the header row sits OUTSIDE the
-                    // ScrollArea, and header/body cells share fixed widths (COLS below), so the
-                    // columns stay aligned without a table widget. Same plausibility guards as
-                    // before — KV-cache hits show "—" for the rates.
-                    const COLS: [(&str, f32); 6] = [
-                        ("time", 58.0),
-                        ("in", 150.0),
-                        ("out", 46.0),
-                        ("decode tok/s", 88.0),
-                        ("prefill tok/s", 95.0),
-                        ("hit %", 46.0),
-                    ];
-                    ui.horizontal(|ui| {
-                        for (h, w) in COLS {
-                            ui.allocate_ui(egui::vec2(w, 15.0), |ui| {
-                                ui.colored_label(egui::Color32::GRAY, egui::RichText::new(h).small());
-                            });
-                        }
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("req_perf_body")
-                        .max_height(215.0)
-                        .show(ui, |ui| {
-                            for r in &st.recent_reqs {
+                    TableBuilder::new(ui)
+                        .striped(true)
+                        .max_scroll_height(235.0)
+                        .column(Column::exact(62.0)) // time
+                        .column(Column::initial(150.0)) // in (incl. "+N new" suffix)
+                        .column(Column::exact(48.0)) // out
+                        .column(Column::initial(92.0)) // decode tok/s
+                        .column(Column::initial(97.0)) // prefill tok/s
+                        .column(Column::remainder()) // hit % — absorbs leftover width
+                        .header(18.0, |mut header| {
+                            for h in ["time", "in", "out", "decode tok/s", "prefill tok/s", "hit %"] {
+                                header.col(|ui| {
+                                    ui.colored_label(
+                                        egui::Color32::GRAY,
+                                        egui::RichText::new(h).small(),
+                                    );
+                                });
+                            }
+                        })
+                        .body(|mut body| {
+                            for r in st.recent_reqs.iter() {
                                 let when = chrono::DateTime::<chrono::Local>::from(
                                     std::time::UNIX_EPOCH + Duration::from_secs(r.at),
                                 )
@@ -3242,7 +3277,10 @@ impl StrataApp {
                                 };
                                 let out_s = format!("{}", r.completion_tokens);
                                 let dec = if r.decode_ms > 1.0 {
-                                    format!("{:.1}", r.completion_tokens as f64 / (r.decode_ms / 1000.0))
+                                    format!(
+                                        "{:.1}",
+                                        r.completion_tokens as f64 / (r.decode_ms / 1000.0)
+                                    )
                                 } else {
                                     "—".to_string()
                                 };
@@ -3262,20 +3300,13 @@ impl StrataApp {
                                     Some(h) => format!("{:.0}%", h),
                                     None => "—".to_string(),
                                 };
-                                ui.horizontal(|ui| {
-                                    let cells = [
-                                        (when.as_str(), 58.0),
-                                        (inp.as_str(), 150.0),
-                                        (out_s.as_str(), 46.0),
-                                        (dec.as_str(), 88.0),
-                                        (pre.as_str(), 95.0),
-                                        (hit.as_str(), 46.0),
-                                    ];
-                                    for (t, w) in cells {
-                                        ui.allocate_ui(egui::vec2(w, 17.0), |ui| {
-                                            ui.label(t);
-                                        });
-                                    }
+                                body.row(19.0, |mut row| {
+                                    row.col(|ui| { ui.label(&when); });
+                                    row.col(|ui| { ui.label(&inp); });
+                                    row.col(|ui| { ui.label(&out_s); });
+                                    row.col(|ui| { ui.label(&dec); });
+                                    row.col(|ui| { ui.label(&pre); });
+                                    row.col(|ui| { ui.label(&hit); });
                                 });
                             }
                         });
@@ -3308,14 +3339,20 @@ impl StrataApp {
             {
                 self.start_update(false);
             }
-            let mut upd_resp = ui.add_enabled(
-                !self.upd.running && !engines_busy,
-                egui::Button::new("Update engine"),
-            );
+            // Green when a check found a newer release (v0.3.25).
+            let upd_btn = if self.update_available {
+                egui::Button::new(egui::RichText::new("Update engine").strong())
+                    .fill(egui::Color32::from_rgb(35, 134, 54))
+            } else {
+                egui::Button::new("Update engine")
+            };
+            let mut upd_resp = ui.add_enabled(!self.upd.running && !engines_busy, upd_btn);
             upd_resp = if engines_busy {
                 upd_resp.on_hover_text(
                     "Stop the server / bench / calibration first — the engine exe is in use.",
                 )
+            } else if self.update_available {
+                upd_resp.on_hover_text("A newer engine release is available — click to update.")
             } else {
                 upd_resp.on_hover_text(
                     "Replaces the engine binary with the newest GitHub release (old one kept as .old).",
